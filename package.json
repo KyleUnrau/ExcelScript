@@ -1,0 +1,30 @@
+{
+  "name": "excelscript",
+  "version": "0.1.0",
+  "description": "Compile a small JavaScript-style program into one native Microsoft 365 Excel formula.",
+  "license": "MIT",
+  "author": "Kyle Unrau",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "excelscript": "bin/excelscript.js"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\"",
+    "example": "node bin/excelscript.js --pretty examples/ledger-balance.js",
+    "verify:excel": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-excel.ps1"
+  },
+  "dependencies": {
+    "acorn": "^8.19.0"
+  }
+}

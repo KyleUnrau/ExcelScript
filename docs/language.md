@@ -1,0 +1,167 @@
+# The Excel Script language
+
+Excel Script is a subset of JavaScript that compiles into one Excel formula. This page lists what the subset contains, where the result behaves like Excel rather than JavaScript, and what the compiler does to produce the formula. The output needs Microsoft 365 Excel, because it uses `LET` and `LAMBDA`.
+
+## Program shape
+
+A program is the body of a function. It holds `const` declarations and function declarations, and ends with a `return`:
+
+```js
+const rate = ref("TaxRate");
+const net = SUM(ref("Sales[Net]"));
+
+function withTax(amount) {
+  return amount * (1 + rate);
+}
+
+return withTax(net);
+```
+
+- Each `const` needs a value, and a binding cannot be reassigned. `let` and `var` are reported.
+- Function declarations are hoisted as in JavaScript, so helpers may follow the `return`. Code of any other kind after the `return` is reported as unreachable.
+- A function body follows the same rules: `const` declarations, nested function declarations, and a final `return`.
+- The returned value may be a single value or an array, which spills into neighboring cells.
+- `"use strict";` and empty statements are allowed and ignored.
+
+## Values
+
+| Source | Formula | Notes |
+| --- | --- | --- |
+| `42`, `0.5`, `1e21`, `0x10` | `42`, `0.5`, `1E+21`, `16` | |
+| `"text"`, `'text'`, `` `text` `` | `"text"` | At most 255 characters, an Excel limit. Join longer text with `CONCAT`. A template literal may not contain `${...}`. |
+| `true`, `false` | `TRUE`, `FALSE` | |
+| `[1, 2, 3]` | `{1,2,3}` | An array constant: one row. |
+| `[[1, 2], [3, 4]]` | `{1,2;3,4}` | Rows of equal length. Elements must be numbers, text or booleans; build arrays of calculated values with `HSTACK` or `VSTACK`. |
+
+`null`, `undefined`, `NaN`, `Infinity`, regular expressions, BigInts and objects have no Excel equivalent and are reported.
+
+## References
+
+`ref("...")` takes one text literal and writes it into the formula unchanged, so the reference behaves exactly as if you had typed it:
+
+| Kind | Examples |
+| --- | --- |
+| Cells and ranges | `ref("A1")`, `ref("$B7:$F7")`, `ref("A:A")`, `ref("3:5")`, `ref("A1#")` (a spilled range) |
+| Other sheets | `ref("Sheet2!A1:B10")`, `ref("'Quarterly Results'!$A$1")`, `ref("[Book.xlsx]Sheet1!A1")` |
+| Table columns | `ref("CADLedger[Account]")`, `ref("Table1[[#This Row],[Amount]]")`, `ref("[@Amount]")` |
+| Workbook names | `ref("BalanceSheetDate")`, `ref("Sheet1!LocalName")` |
+
+Relative parts of a reference move when the formula is filled or copied. `$B7:$F7` becomes `$B8:$F8` one row down, while table columns and workbook names stay put. The text is checked when the program is compiled: an unbalanced bracket, a column past `XFD`, or text that is not one of the forms above is reported. Because the reference is fixed at compile time, `ref()` cannot take a calculated value. Use `INDIRECT` or `OFFSET` for references built at calculation time.
+
+A `LAMBDA` saved in the workbook's Name Manager is called through `ref`: `ref("TaxOn")(amount)` compiles to `TaxOn(amount)`.
+
+## Excel functions
+
+A name that is not declared in the program is looked up among Excel's built-in functions. Excel ignores case, so `sum(...)` and `SUM(...)` both compile to `SUM(...)`. Names with dots, such as `STDEV.S(...)` and `NORM.S.DIST(...)`, are written as they are. JavaScript cannot spell a name such as `T.DIST.2T`, so you may use underscores in place of the dots: `T_DIST_2T(...)`.
+
+- An Excel function may be passed as a value to a function that takes one, as in `BYROW(ref("A1:C3"), SUM)`.
+- An unknown function name is reported, with a hint to call workbook `LAMBDA`s through `ref`.
+- `LET` and `LAMBDA` cannot be called directly. Use `const` and functions, and the compiler writes them.
+- A local declaration hides an Excel function of the same name, as JavaScript scoping implies.
+
+## Operators
+
+| Source | Formula | Notes |
+| --- | --- | --- |
+| `a + b`, `a - b`, `a * b`, `a / b` | `a+b`, `a-b`, `a*b`, `a/b` | `+` only adds numbers. To join text, use `CONCAT(a, b)`; `"a" + x` is reported. |
+| `a ** b` | `a^b` | |
+| `-a` | `-a` | |
+| `a === b`, `a == b` | `a=b` | Text compares without regard to case. |
+| `a !== b`, `a != b` | `a<>b` | |
+| `<`, `<=`, `>`, `>=` | the same | |
+| `!a` | `NOT(a)` | |
+| `test ? a : b` | `IF(test,a,b)` | See [Conditions](#conditions). |
+
+Parentheses in the formula follow Excel's precedence rules, which differ from JavaScript's, so `(-2) ** 2` compiles to `-2^2` and `-(2 ** 2)` to `-(2^2)`. Excel applies unary minus before `^` and evaluates `^` from left to right, so `2 ** 3 ** 2` compiles to `2^(3^2)`.
+
+**Operators on ranges work cell by cell.** When an operand is a range or an array, Excel applies the operator to each element and returns an array of the same shape. `LEN(names) > 0` is an array of `TRUE` and `FALSE`, one for each cell of `names`, which is what `XLOOKUP(true, LEN(names) > 0, names)` needs. `ref("A1:A3") * 2` is an array of three numbers. The same applies to function calls that expect a single value, such as `LEN` here.
+
+Not supported: `%` (use `MOD`, which takes the sign of the divisor rather than the dividend), `&&` and `||` (use `AND` and `OR` for single values, or `*` and `+` to combine array masks), `??`, the bitwise operators (use `BITAND`, `BITOR`, `BITXOR`, `BITLSHIFT`, `BITRSHIFT`), unary `+` (use `VALUE` or `N`), `typeof`, `in`, `instanceof`, assignment, `++` and `--`.
+
+## Functions
+
+Function declarations and arrow functions compile to `LAMBDA`:
+
+```js
+function sumSide(amounts) { ... }        // a LET step named sumSide
+const double = (x) => x * 2;             // the same, from an arrow function
+MAP(ref("A1:A3"), (x) => x * 2);         // an inline LAMBDA
+```
+
+- Functions may read the constants and parameters of the scopes around them, as closures do.
+- A function may be passed as a value, as in `MAP(range, double)`, or take no parameters.
+- A call must pass exactly the declared number of arguments, because a `LAMBDA` called with the wrong number of arguments returns `#VALUE!`.
+- Recursion is reported, because `LET` cannot bind a `LAMBDA` that calls itself. A recursive function can be saved in the Name Manager and called through `ref("Name")(...)`.
+- Default parameters, rest parameters, destructuring, `async` functions, generators and named function expressions are reported.
+
+Reading a `const` before its declaration has run is reported, as JavaScript would throw at that point. That includes reads through a function called too early, and reads in a callback that runs while the value is computed, as in `MAP`. A function may read a constant declared after it, provided it is only called after that constant exists.
+
+## Where Excel differs from JavaScript
+
+The formula runs in Excel, so values behave as Excel values:
+
+- **Errors are values.** `10 / 0` is `#DIV/0!` rather than `Infinity`. An error passes through operators and most functions into the result, and the compiler neither adds nor removes error handling. Use `IFERROR` or `IFNA` to handle one. A `LET` step whose value is an error affects the result only if it is used.
+- **Blank cells** read as `0` in arithmetic and as `""` in text comparisons. `ref("A1") === 0` is `TRUE` when A1 is empty.
+- **Comparisons** of text ignore case. A number and text are never equal, and any text compares as greater than any number.
+- **Booleans** count as 1 and 0 in arithmetic, as in JavaScript.
+
+### Conditions
+
+`test ? a : b` compiles to `IF(test, a, b)`, which returns the branch it picks: with a single `TRUE` or `FALSE` condition, Excel calculates only that branch. An error in the other branch does not reach the result, so `d === 0 ? 0 : 10 / d` returns 0 when `d` is 0. When the condition is an array, `IF` works element by element: it calculates both branches and picks from them per element. An error in the condition itself is the result.
+
+`AND` and `OR` calculate all of their arguments; they do not short-circuit as `&&` and `||` do.
+
+## What the compiler writes
+
+- Each scope with bindings becomes one `LET`, and each function becomes a `LAMBDA` bound in that `LET`. A scope with more than 126 bindings, the most one `LET` takes, continues in a nested `LET`.
+- Bindings appear in source order, except that a function moves below the constants it reads, because a `LET` name only sees the names before it.
+- **Simple programs stay simple.** `return SUM(ref("A2:A10"));` compiles to `=SUM(A2:A10)`. The compiler:
+  - drops bindings nothing uses, with a warning;
+  - replaces an alias such as `const b = a` with what it names;
+  - writes a literal or reference in place wherever that keeps the formula from growing. A short reference such as `$B7:$F7` is repeated, and a long one used many times stays a `LET` step;
+  - writes a calculation used once in place, unless that use is inside a function, where it would be recalculated on every call.
+- **Calculations are never merged or moved out of a branch.** Each source call is its own formula call, so `RAND() - RAND()` stays two calls, and `const r = RAND(); return r - r;` stays one `LET` step. A calculation is only ever moved to the place that uses it, so nothing leaves a conditional branch.
+- If writing single-use calculations in place would nest functions past Excel's limit, the compiler keeps every `const` as its own `LET` step instead.
+- **Names.** `LET` and `LAMBDA` names come from the source identifiers, adjusted to be legal and unambiguous in Excel. A name that reads as a cell or R1C1 reference (`a1`, `r`, `c`), matches an Excel function (`sum`, `n`, `t`, `price`), or matches a table or workbook name used in a `ref` gets a trailing underscore: `a1_`, `sum_`. Excel ignores case, so names that differ only by case get a number: `total` and `Total_2`. Characters Excel does not allow, such as `$`, become underscores, and leading ones are dropped. A name is never reused inside its own scope, so no name hides another.
+
+## Limits
+
+The compiler reports a formula that Excel would refuse, with the measured size and a source expression that contributes to it. [scripts/verify-excel.ps1](../scripts/verify-excel.ps1) checks the length and nesting limits against Excel itself.
+
+| Limit | Value | Reported as |
+| --- | --- | --- |
+| Formula length, including `=` | 8,192 characters | `formula-too-long`, pointing at the largest step |
+| Function nesting | 64 levels inside the outermost function: 65 functions on one path, counting each Excel function, `IF`, `LET`, `LAMBDA` and call of a local function | `nesting-too-deep`, pointing at the deepest call |
+| Text in a formula | 255 characters | `text-too-long` |
+| Arguments to one function | 255 | `too-many-arguments` |
+| Parameters of one function | 253 | `too-many-parameters` |
+
+Excel also limits a formula's internal, compiled form to 16,384 bytes. That size depends on Excel's own encoding and cannot be measured from the text, so check large formulas by entering them in Excel.
+
+## Diagnostics
+
+Every diagnostic has a stable `code`:
+
+| Code | Meaning |
+| --- | --- |
+| `syntax-error` | The source is not valid JavaScript. |
+| `unsupported-syntax` | Valid JavaScript outside the subset, with a hint where Excel has an equivalent. |
+| `unknown-identifier` | A name that is neither declared nor an Excel function. |
+| `unknown-function` | A call of a name that is neither a local function nor an Excel function. |
+| `function-as-value` | An Excel function used as a value outside a call's arguments. |
+| `invalid-reference` | `ref()` without one text literal, or with text that is not a reference. |
+| `missing-return` | A script or function without a final `return`, or a `return` with no value. |
+| `unreachable-code` | Code after the `return`. |
+| `duplicate-declaration` | A second declaration of a name in one scope. |
+| `used-before-declaration` | A `const` read before its declaration has run. |
+| `recursive-function` | A function that calls itself, directly or through other functions. |
+| `argument-count` | A call of a local function with the wrong number of arguments. |
+| `text-concatenation` | `+` with text, which Excel cannot add. |
+| `invalid-number` | A number too large for Excel. |
+| `text-too-long`, `too-many-arguments`, `too-many-parameters`, `formula-too-long`, `nesting-too-deep` | An Excel limit; see [Limits](#limits). |
+| `too-complex` | An expression nested thousands of levels deep, beyond what the compiler can walk. A chain of operators such as `a + b + c + ...` is not nested in this sense, and compiles at any length Excel allows. |
+| `unused-binding` (warning) | A `const` or function nothing uses. It is left out of the formula. |
+
+## Not in this release
+
+Loops, `if` statements, mutation, objects, classes, `async` code, writes to the workbook, and TypeScript syntax such as type annotations are outside the subset. Use conditional expressions in place of `if`, and Excel's array functions (`MAP`, `REDUCE`, `SCAN`, `MAKEARRAY`, `SEQUENCE`) in place of loops.

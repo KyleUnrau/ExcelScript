@@ -1,0 +1,230 @@
+<#
+.SYNOPSIS
+Checks compiled formulas in a real copy of Microsoft 365 Excel.
+
+.DESCRIPTION
+Compiles the examples, builds the ledger fixture described in the README in a
+new workbook, enters the formulas, and compares the values Excel calculates
+with the expected results. It also checks that Excel accepts formulas at the
+length and nesting limits the compiler enforces, and refuses them one step
+past those limits.
+
+Excel runs hidden, and the workbook is closed without saving. Requires Windows,
+Node.js, and desktop Excel with LET and LAMBDA (Microsoft 365).
+#>
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+$cli = Join-Path $root 'bin/excelscript.js'
+$script:failures = 0
+
+function Get-Formula([string] $Path) {
+    $output = & node $cli (Join-Path $root $Path)
+    if ($LASTEXITCODE -ne 0) { throw "excelscript could not compile $Path" }
+    return ($output -join "`n").Trim()
+}
+
+# Compiles source text. Returns the formula, or $null when the compiler
+# reports an error.
+function Get-FormulaFromSource([string] $Source) {
+    # --json keeps diagnostics off stderr, which PowerShell 5.1 would raise as errors.
+    $result = ($Source | & node $cli --json) -join "`n" | ConvertFrom-Json
+    if ($result.ok) { return $result.formula }
+    return $null
+}
+
+Add-Type -Namespace ExcelScript -Name Native -MemberDefinition @'
+[DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+'@
+
+# Value2 returns Excel errors as Int32 codes such as -2146826281 (#DIV/0!).
+function Format-Value($Value) {
+    if ($Value -is [int]) {
+        $errors = @{ 2000 = '#NULL!'; 2007 = '#DIV/0!'; 2015 = '#VALUE!'; 2023 = '#REF!'; 2029 = '#NAME?';
+            2036 = '#NUM!'; 2042 = '#N/A'; 2045 = '#SPILL!'; 2047 = '#BLOCKED!'; 2049 = '#FIELD!'; 2050 = '#CALC!' }
+        $code = $Value + 2146828288
+        if ($errors.ContainsKey($code)) { return $errors[$code] }
+    }
+    return $Value
+}
+
+function Test-Equal([string] $Name, $Actual, $Expected) {
+    $shown = Format-Value $Actual
+    if ($shown -is [double] -and $Expected -is [double]) { $same = [math]::Abs($shown - $Expected) -lt 1e-9 } else { $same = "$shown" -ceq "$Expected" }
+    if ($same) {
+        Write-Host "PASS  $Name"
+    } else {
+        Write-Host "FAIL  $Name"
+        Write-Host "      expected: $Expected"
+        Write-Host "      actual:   $shown"
+        $script:failures++
+    }
+}
+
+# Checks that the compiler and Excel agree about a source at the edge of a
+# limit: both accept it, or both refuse it. When the compiler refuses it,
+# Excel is given RawFormula, the text the source would compile to.
+function Test-Limit($Cell, [string] $Name, [string] $Source, [string] $RawFormula, [bool] $Expected) {
+    $formula = Get-FormulaFromSource $Source
+    $compiled = $null -ne $formula
+    if (-not $compiled) { $formula = $RawFormula }
+    try {
+        $Cell.Formula2 = $formula
+        $accepted = $true
+    } catch {
+        $accepted = $false
+    }
+    $Cell.ClearContents() | Out-Null
+    $describe = @{ $true = 'accepted'; $false = 'refused' }
+    Test-Equal "compiler: $Name is $($describe[$Expected])" $describe[$compiled] $describe[$Expected]
+    Test-Equal "Excel:    $Name is $($describe[$Expected])" $describe[$accepted] $describe[$Expected]
+}
+
+$ledger = Get-Formula 'examples/ledger-balance.js'
+$division = Get-Formula 'examples/safe-division.js'
+Write-Host "Ledger formula:   $ledger"
+Write-Host "Division formula: $division"
+Write-Host ''
+
+# New-Object starts a separate, hidden Excel. If Excel ever hands back an
+# instance someone is using, stop rather than close their workbooks.
+$excel = New-Object -ComObject Excel.Application
+if ($excel.Visible -or $excel.Workbooks.Count -gt 0) {
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel)
+    throw 'Excel returned an instance that is already in use. Close Excel and run the script again.'
+}
+$excelProcessId = 0
+[void][ExcelScript.Native]::GetWindowThreadProcessId([IntPtr]$excel.Hwnd, [ref]$excelProcessId)
+$workbook = $sheet = $table = $probe = $null
+try {
+    $excel.Visible = $false
+    $excel.DisplayAlerts = $false
+    $workbook = $excel.Workbooks.Add()
+    $sheet = $workbook.Worksheets.Item(1)
+
+    # Ledger: a debit on the cutoff date, an undated credit, a debit after the
+    # cutoff, and a debit for another account.
+    $cutoff = (Get-Date '2026-12-31').ToOADate()
+    $rows = @(
+        @('Account', 'Date', 'DR', 'CR'),
+        @('Cash', $cutoff, 100, $null),
+        @('Cash', $null, $null, 25),
+        @('Cash', ($cutoff + 5), 40, $null),
+        @('Other', ($cutoff - 30), 500, $null)
+    )
+    # PowerShell's COM binder keeps the type of the first value assigned at a
+    # call site, so the loop writes every cell as text and lets Excel parse it.
+    for ($r = 0; $r -lt $rows.Count; $r++) {
+        for ($c = 0; $c -lt 4; $c++) {
+            $address = '{0}{1}' -f [char](72 + $c), ($r + 1)
+            if ($null -ne $rows[$r][$c]) { $sheet.Range($address).Formula = [string]$rows[$r][$c] }
+        }
+    }
+    $table = $sheet.ListObjects.Add(1, $sheet.Range('H1:K5'), [Type]::Missing, 1)
+    $table.Name = 'CADLedger'
+    $sheet.Range('M1').Value2 = $cutoff
+    $workbook.Names.Add('BalanceSheetDate', "='$($sheet.Name)'!`$M`$1") | Out-Null
+
+    # Lookup rows: the account comes after a blank cell. Row 8 is for the fill-down check.
+    $sheet.Range('C7').Value2 = 'Cash'
+    $sheet.Range('D7').Value2 = 'Other'
+    $sheet.Range('D8').Value2 = 'Other'
+
+    $sheet.Range('A7').Formula2 = $ledger
+    $excel.Calculate()
+    Test-Equal 'ledger balance is 75' $sheet.Range('A7').Value2 75.0
+
+    $sheet.Range('K3').Value2 = 30
+    $excel.Calculate()
+    Test-Equal 'ledger balance recalculates to 70 when the undated credit is 30' $sheet.Range('A7').Value2 70.0
+
+    $sheet.Range('A7:A8').FillDown() | Out-Null
+    $excel.Calculate()
+    Test-Equal 'filled-down formula looks up $B8:$F8 and keeps the table and name references' $sheet.Range('A8').Formula2 $ledger.Replace('$B7:$F7', '$B8:$F8')
+    Test-Equal 'filled-down formula calculates the balance of the account in row 8' $sheet.Range('A8').Value2 500.0
+
+    $sheet.Range('B1').Formula2 = $division
+    $sheet.Range('A1').Value2 = 0
+    $excel.Calculate()
+    Test-Equal 'conditional returns 0 for a numeric zero without #DIV/0!' $sheet.Range('B1').Value2 0.0
+    $sheet.Range('A1').Value2 = 4
+    $excel.Calculate()
+    Test-Equal 'conditional divides when A1 is 4' $sheet.Range('B1').Value2 2.5
+
+    # A LET step that holds #DIV/0! must not leak when only the other branch runs.
+    $shared = Get-FormulaFromSource 'const d = ref("A1"); const q = 10 / d; return d === 0 ? 0 : q * q;'
+    $sheet.Range('B2').Formula2 = $shared
+    $sheet.Range('A1').Value2 = 0
+    $excel.Calculate()
+    Test-Equal "unused LET error stays contained: $shared" $sheet.Range('B2').Value2 0.0
+
+    # Programs that are also plain JavaScript must give the same value in
+    # Excel as in Node: precedence, unary minus with **, closures, shadowing,
+    # and functions declared after the return.
+    $probe = $sheet.Range('Z1')
+    $evaluate = "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(new Function(s)())))"
+    $programs = @(
+        'return (-2) ** 2;',
+        'return -(2 ** 2);',
+        'return 2 ** 3 ** 2;',
+        'return (2 ** 3) ** 2;',
+        'return 2 ** -1;',
+        'return 10 - (4 - 3) - -(-3);',
+        'return 2 * (3 + 4) - 6 / (1 + 2);',
+        'return 1 === (2 < 3);',
+        'return (1 < 2) === true;',
+        'return !(3 > 4) === true;',
+        'const scale = 3; const f = (x) => x * scale + 1; return f(2) + f(f(1));',
+        'const x = 4 * 4; function g(x) { return x * 2; } return g(x + 1) + x;',
+        'const k = 5 + 1; return h(2) + h(3); function h(n) { return n * k; }',
+        'const t = 2 * 5; const u = t * t; return u > 50 ? u - t : u + t;'
+    )
+    foreach ($program in $programs) {
+        $expected = $program | & node -e $evaluate
+        $formula = Get-FormulaFromSource $program
+        $probe.Formula2 = $formula
+        $excel.Calculate()
+        $value = $probe.Value2
+        $actual = if ($value -is [bool]) { "$value".ToLowerInvariant() } else { "$value" }
+        $probe.ClearContents() | Out-Null
+        Test-Equal "matches JavaScript: $program -> $formula" $actual $expected
+    }
+
+    # 65 functions on one path: the outermost plus 64 nested levels.
+    foreach ($depth in 65, 66) {
+        $nested = ('ABS(' * $depth) + '1' + (')' * $depth)
+        Test-Limit $probe "$depth nested functions" "return $nested;" "=$nested" ($depth -eq 65)
+    }
+    # CONCAT of 40 texts of 200 characters and one of 61 is 8,192 characters.
+    foreach ($last in 61, 62) {
+        $texts = @(1..40 | ForEach-Object { '"' + ('x' * 200) + '"' }) + ('"' + ('x' * $last) + '"')
+        $call = 'CONCAT(' + ($texts -join ',') + ')'
+        Test-Limit $probe "a $(8131 + $last)-character formula" "return $call;" "=$call" ($last -eq 61)
+    }
+} finally {
+    if ($workbook) { $workbook.Close($false) }
+    $excel.Quit()
+    foreach ($object in $probe, $table, $sheet, $workbook, $excel) {
+        if ($object) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($object) }
+    }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    # Excel can outlive Quit while a reference is pending. Stop the instance
+    # this script started, and only that one, if it is still running.
+    $started = if ($excelProcessId -gt 0) { Get-Process -Id $excelProcessId -ErrorAction SilentlyContinue }
+    if ($started -and $started.ProcessName -eq 'EXCEL' -and -not $started.WaitForExit(10000)) {
+        Stop-Process -Id $excelProcessId -Force
+    }
+}
+
+Write-Host ''
+if ($script:failures -gt 0) {
+    Write-Host "$($script:failures) check(s) failed."
+    exit 1
+}
+Write-Host 'All Excel checks passed.'
