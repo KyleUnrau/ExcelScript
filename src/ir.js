@@ -11,15 +11,18 @@
 //   local   { binding }               use of a const, function or parameter
 //   call    { name, args }            Excel function call, including IF and NOT
 //   apply   { callee, args }          call of a LAMBDA value: a local, ref("Name") or a lambda
-//   binary  { op, left, right }       Excel operator: = <> < <= > >= + - * / ^
+//   binary  { op, left, right }       Excel operator: = <> < <= > >= & + - * / ^
 //   neg     { operand }               unary minus
 //   lambda  { params, body, name }    LAMBDA; params are bindings, body is a block
-//   block   { bindings, result }      LET when bindings is not empty
+//   block   { bindings, result }      LET when bindings is not empty; a function
+//                                     body, or a branch of an if statement
 //   error   {}                        placeholder after a reported error
 //
 // A binding is { name, kind: 'const' | 'function' | 'param', owner, order, value,
 // arity, refs, loc, excelName }. Its owner is the lambda whose scope declares
-// it, or null at the top of the script.
+// it, or null at the top of the script. While lowering, a binding also holds
+// its scope, a const its initializer (init), and a binding declared in a body
+// the segment of that body it belongs to (see lowerBody in lower.js).
 
 export function children(node) {
   switch (node.kind) {
@@ -40,21 +43,21 @@ export function children(node) {
   }
 }
 
-/** Calls visit for each lambda in node that is not inside another lambda. */
-export function forEachOutermostLambda(node, visit) {
-  if (node.kind === 'lambda') {
-    visit(node);
-    return;
+/**
+ * Calls visit for each block inside node that is not inside another block:
+ * the bodies of lambdas, and the blocks of if statements' branches.
+ */
+export function forEachInnerBlock(node, visit) {
+  for (const child of children(node)) {
+    if (child.kind === 'block') visit(child);
+    else forEachInnerBlock(child, visit);
   }
-  for (const child of children(node)) forEachOutermostLambda(child, visit);
 }
 
 /** Calls visit for the block and every block nested inside it, outermost first. */
 export function forEachBlock(block, visit) {
   visit(block);
-  for (const child of children(block)) {
-    forEachOutermostLambda(child, (lambda) => forEachBlock(lambda.body, visit));
-  }
+  forEachInnerBlock(block, (inner) => forEachBlock(inner, visit));
 }
 
 /** Replaces uses of bindings and drops their declarations, in place. */

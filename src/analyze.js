@@ -3,7 +3,7 @@
 // while JavaScript hoists function declarations, so a function may need to
 // move below the constants it reads.
 
-import { children, forEachOutermostLambda } from './ir.js';
+import { children, forEachInnerBlock } from './ir.js';
 
 export function analyze(block, diagnostics) {
   const members = new Set(block.bindings);
@@ -25,9 +25,7 @@ export function analyze(block, diagnostics) {
   const acyclic = inOrder && checkRecursion(block, allRefs, diagnostics);
   if (acyclic) block.bindings = topologicalOrder(block.bindings, allRefs);
 
-  for (const child of children(block)) {
-    forEachOutermostLambda(child, (lambda) => analyze(lambda.body, diagnostics));
-  }
+  forEachInnerBlock(block, (inner) => analyze(inner, diagnostics));
 }
 
 function collectRefs(node, members, all, immediate) {

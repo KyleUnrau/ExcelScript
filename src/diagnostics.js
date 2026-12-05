@@ -27,7 +27,11 @@ export class DiagnosticBag {
   }
 
   get hasErrors() {
-    return this.items.some((item) => item.severity === 'error');
+    return this.errorCount > 0;
+  }
+
+  get errorCount() {
+    return this.items.filter((item) => item.severity === 'error').length;
   }
 
   sorted() {

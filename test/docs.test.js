@@ -25,4 +25,10 @@ describe('docs/language.md', () => {
     const program = docs.match(/## Program shape[\s\S]*?```js\n([\s\S]*?)```/)[1];
     assert.equal(formula(program), '=LET(withTax,LAMBDA(amount,amount*(1+TaxRate)),withTax(SUM(Sales[Net])))');
   });
+
+  it('shows the formula the compiler writes for the if statement example', () => {
+    const docs = read('../docs/language.md');
+    const example = docs.match(/### `if` statements[\s\S]*?```js\n([\s\S]*?)\/\/ (=.*)\n```/);
+    assert.equal(formula(example[1]), example[2]);
+  });
 });

@@ -165,9 +165,9 @@ try {
 
     # Programs that are also plain JavaScript must give the same value in
     # Excel as in Node: precedence, unary minus with **, closures, shadowing,
-    # and functions declared after the return.
+    # functions declared after the return, if statements, and joining text.
     $probe = $sheet.Range('Z1')
-    $evaluate = "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(new Function(s)())))"
+    $evaluate = "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const v=new Function(s)();console.log(typeof v==='string'?v:JSON.stringify(v))})"
     $programs = @(
         'return (-2) ** 2;',
         'return -(2 ** 2);',
@@ -182,7 +182,17 @@ try {
         'const scale = 3; const f = (x) => x * scale + 1; return f(2) + f(f(1));',
         'const x = 4 * 4; function g(x) { return x * 2; } return g(x + 1) + x;',
         'const k = 5 + 1; return h(2) + h(3); function h(n) { return n * k; }',
-        'const t = 2 * 5; const u = t * t; return u > 50 ? u - t : u + t;'
+        'const t = 2 * 5; const u = t * t; return u > 50 ? u - t : u + t;',
+        'const x = 7; if (x > 5) return x * 2; return x;',
+        'const x = -3; if (x > 0) { return 1; } else if (x < 0) { return -1; } else { return 0; }',
+        'const d = 0; if (d === 0) return 0; const q = 10 / d; return q * q;',
+        'const n = 4; if (n > 10) { const m = n * 2; return m * m; } const m = n + 1; return m * m;',
+        'const k = 3; if (k < 0) return 0; const j = k * 2; function f(v) { return v + j; } return f(1);',
+        'if (2 < 1) return f(0); return f(1); function f(v) { return v * 3; }',
+        'return "a" + 1 + 2;',
+        'return 1 + 2 + "a";',
+        'return "x" + (1 + 2) + "y";',
+        'const p = "<="; const c = p + 5; return c + "!";'
     )
     foreach ($program in $programs) {
         $expected = $program | & node -e $evaluate
@@ -206,6 +216,18 @@ try {
         $call = 'CONCAT(' + ($texts -join ',') + ')'
         Test-Limit $probe "a $(8131 + $last)-character formula" "return $call;" "=$call" ($last -eq 61)
     }
+
+    # Table columns read through a const. The last column's name needs a
+    # second pair of brackets and escapes for [, ] and #. Adding the column
+    # moves cells to the right of the table, so this check runs last.
+    $columns = Get-FormulaFromSource 'const t = ref("CADLedger"); return SUM(t.DR) - SUM(t["CR"]) + SUM(t["Net [#1]"]);'
+    $column = $table.ListColumns.Add()
+    $column.Name = 'Net [#1]'
+    $column.DataBodyRange.Cells.Item(1).Value2 = 1000
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($column)
+    $sheet.Range('B3').Formula2 = $columns
+    $excel.Calculate()
+    Test-Equal "table columns: $columns" $sheet.Range('B3').Value2 1610.0
 } finally {
     if ($workbook) { $workbook.Close($false) }
     $excel.Quit()
