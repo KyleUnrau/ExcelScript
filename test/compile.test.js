@@ -259,6 +259,22 @@ describe('table columns', () => {
     );
   });
 
+  it('may be named by a const bound to text', () => {
+    assert.equal(formula('const t = ref("CADLedger");\nconst side = "DR";\nreturn SUM(t[side]);'), '=SUM(CADLedger[DR])');
+  });
+
+  it('look up a column whose name is calculated among the table headers', () => {
+    assert.equal(
+      formula('const t = ref("CADLedger");\nreturn SUM(t[ref("A1")]);'),
+      '=SUM(INDEX(CADLedger,0,XMATCH(A1,CADLedger[#Headers])))',
+    );
+    assert.equal(
+      formula('function sumColumn(name, t) { return SUMIFS(t[name], t.Account, "Cash"); }\nconst l = ref("CADLedger");\nreturn sumColumn("DR", l) - sumColumn("CR", l);'),
+      '=LET(sumColumn,LAMBDA(name,SUMIFS(INDEX(CADLedger,0,XMATCH(name,CADLedger[#Headers])),CADLedger[Account],"Cash")),' +
+        'sumColumn("DR")-sumColumn("CR"))',
+    );
+  });
+
   it('count as uses of the const that names the table', () => {
     assert.deepEqual(compile('const t = ref("CADLedger"); return SUM(t.DR);').diagnostics, []);
   });

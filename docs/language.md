@@ -56,7 +56,14 @@ ledger.DR                   // CADLedger[DR]
 ledger["Opening Balance"]   // CADLedger[[Opening Balance]]
 ```
 
-`ledger[DR]` is reported, because in JavaScript it reads the property named by the value of a variable `DR`.
+The column name may also be a value. A `const` bound to text names the column as text does. Any other value, such as a parameter or a cell, is looked up among the table's headers while Excel calculates. `INDEX` returns a range, so the column can go where Excel requires one, as in `SUMIFS`:
+
+```js
+ledger[side]          // const side = "DR": CADLedger[DR]
+ledger[columnName]    // INDEX(CADLedger,0,XMATCH(columnName,CADLedger[#Headers]))
+```
+
+A name that matches no header gives `#N/A`. `ledger[DR]` with no `DR` declared is reported, since `ledger["DR"]` is most likely meant.
 
 A function may read columns of a table passed to it. In Excel, a `LAMBDA` parameter holds values without column names, so the compiler writes the function for the table instead: when a call passes a table, as `ref("Table")` or a `const` bound to one, the call uses a copy of the function in which that parameter is the table. That also applies when the function passes the parameter on to another function that reads its columns.
 

@@ -668,22 +668,37 @@ class Lowerer {
   // table.Column and table["Column"] read a column of a table that a const
   // names with ref, as ref("Table[Column]") would. Inside a function, a
   // parameter holds a value rather than a table, so it has no columns to name.
+  //
+  // table[name], with a name calculated in Excel, looks the column up among
+  // the table's headers. INDEX of a range returns a range, so the result can
+  // go where Excel requires one, as in SUMIFS.
   lowerMember(node, scope) {
     const object = node.object;
     const table = !node.optional && this.tableName(object, scope);
     if (table) {
-      const column = node.computed ? textValue(node.property) : node.property.name;
+      const column = node.computed ? this.constantText(node.property, scope) : node.property.name;
       if (column !== undefined) {
         if (object.type === 'Identifier') scope.lookup(object.name).refs++;
+        if (node.computed && node.property.type === 'Identifier') scope.lookup(node.property.name).refs++;
         return this.lowerReferenceText(`${table}[${columnSpecifier(column)}]`, node.property, node);
+      }
+      // ledger[DR] with no DR declared is most likely meant as ledger["DR"].
+      const meantAsText = node.property.type === 'Identifier' && !scope.lookup(node.property.name);
+      if (!meantAsText) {
+        if (object.type === 'Identifier') scope.lookup(object.name).refs++;
+        const name = this.lowerExpression(node.property, scope);
+        const headers = this.lowerReferenceText(`${table}[#Headers]`, node.property, node);
+        const position = { kind: 'call', name: 'XMATCH', args: [name, headers], loc: node.property.loc };
+        const tableRef = this.lowerReferenceText(table, object, object);
+        return { kind: 'call', name: 'INDEX', args: [tableRef, { kind: 'num', value: 0 }, position], loc: node.loc };
       }
       if (node.property.type === 'Identifier') {
         const name = object.type === 'Identifier' ? object.name : `ref("${table}")`;
         const column = node.property.name;
         return this.unsupported(
           node,
-          `\`${name}[${column}]\` reads the property named by the value of \`${column}\`, which is not a column name.`,
-          `To read the ${column} column, write ${name}.${column}, ${name}["${column}"], or ref("${table}[${column}]").`,
+          `\`${column}\` is not declared, so \`${name}[${column}]\` has no column name to read.`,
+          `To read the ${column} column, write ${name}.${column}, ${name}["${column}"], or ref("${table}[${column}]"). To name the column with a value, declare \`${column}\`.`,
         );
       }
     }
@@ -698,6 +713,15 @@ class Lowerer {
       return ERROR;
     }
     return this.unsupported(node, 'Property access is not supported.');
+  }
+
+  // The text of a text literal, or of a const bound to one.
+  constantText(node, scope, seen = new Set()) {
+    if (node.type !== 'Identifier') return textValue(node);
+    const binding = scope.lookup(node.name);
+    if (binding?.kind !== 'const' || !binding.init || seen.has(binding)) return undefined;
+    seen.add(binding);
+    return this.constantText(binding.init, binding.scope, seen);
   }
 
   // The table or workbook name that a node refers to: a const bound to
