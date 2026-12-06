@@ -1,6 +1,6 @@
 # Excel Script
 
-Write a worksheet calculation as a small JavaScript program, then compile it into one native Microsoft 365 Excel formula. You can name intermediate results with `const`, factor work into local functions, and `return` the answer. The compiler writes `LET` for the names, `LAMBDA` for the functions and `IF` for conditionals. You paste the formula into a cell, and it recalculates like any other formula, with no macros, add-ins or workbook functions to install.
+Write a worksheet calculation as a small JavaScript program, then compile it into one native Microsoft 365 Excel formula. You can name intermediate results with `const`, factor work into local functions, branch with `if`, and `return` the answer. The compiler writes `LET` for the names, `LAMBDA` for the functions and `IF` for conditions and logical operators. You paste the formula into a cell, and it recalculates like any other formula, with no macros, add-ins or workbook functions to install.
 
 ## Example
 
@@ -68,6 +68,191 @@ Given this ledger, with `BalanceSheetDate` set to 2026-12-31:
 
 Row 7 has `B7` empty and `Cash` in `C7`. The formula returns **75**: the debit of 100 on the cutoff date, minus the undated credit of 25. The debit of 40 falls after the cutoff, and the 500 belongs to another account. Changing the credit to 30 recalculates the balance to **70**.
 
+## More examples
+
+### A balance sheet history
+
+[examples/balance-sheet-historical.js](examples/balance-sheet-historical.js) fills a column of a reporting table, one row per date. For the account named in `Z4`, each row shows either the account's balance on that date or the movement on that date, depending on the workbook name `Mode`. A row stays blank when the ledger has no entries on its date and the date is not before `BalanceSheetDate`:
+
+```js
+const ledger = ref("CADLedger");
+const accountName = ref("Z$4");
+const reportingDate = ref("[@Date]");
+const balanceSheetDate = ref("BalanceSheetDate");
+
+function computeLedgerColumn(
+    account,
+    dateCriteria,
+    column,
+    accountRange,
+    dateRange
+) {
+    return SUMIFS(
+        column,
+        accountRange, account,
+        dateRange, dateCriteria
+    );
+}
+
+function computeLedgerDelta(
+    account,
+    dateCriteria,
+    ledger
+) {
+    const debitSum = computeLedgerColumn(account, dateCriteria, ledger["DR"], ledger["Account"], ledger["Date"]);
+    const creditSum = computeLedgerColumn(account, dateCriteria, ledger["CR"], ledger["Account"], ledger["Date"]);
+
+    return debitSum - creditSum;
+}
+
+function computeBalance(
+    account,
+    date,
+    ledger
+) {
+    return computeLedgerDelta(account, "<=" + date, ledger) + computeLedgerDelta(account, "", ledger);
+}
+
+if (COUNTIFS(ledger["Date"], reportingDate) > 0 || balanceSheetDate > reportingDate) {
+    if (ref("Mode") === "Balances") return computeBalance(accountName, reportingDate, ledger);
+    return computeLedgerDelta(accountName, reportingDate, ledger);
+}
+
+return undefined;
+```
+
+It uses several things the first example does not:
+
+- **Tables as parameters.** `computeLedgerDelta` reads `ledger["DR"]`, `ledger["Account"]` and `ledger["Date"]` from its `ledger` parameter. A `LAMBDA` parameter holds values without column names, so every call that passes the `CADLedger` table uses a version of the function written for that table. The table is passed on from `computeBalance` to `computeLedgerDelta`, and neither `LAMBDA` takes it as a parameter.
+- **`if` statements and early returns.** The nested `if`s become nested `IF`s, and the code after the outer `if` becomes the value when its condition is false.
+- **`||`** compiles to `IF(a, TRUE, b)`, which only calculates `b` when it needs to.
+- **`return undefined;`** gives `""`, which the cell shows as blank.
+- **`"<=" + date`** joins text, so it compiles to `"<="&date`.
+
+The compiled formula:
+
+```
+=LET(
+    computeLedgerColumn, LAMBDA(account, dateCriteria, column_, accountRange, dateRange,
+        SUMIFS(column_, accountRange, account, dateRange, dateCriteria)
+    ),
+    computeLedgerDelta, LAMBDA(account, dateCriteria,
+        computeLedgerColumn(
+            account,
+            dateCriteria,
+            CADLedger[DR],
+            CADLedger[Account],
+            CADLedger[Date]
+        ) - computeLedgerColumn(
+            account,
+            dateCriteria,
+            CADLedger[CR],
+            CADLedger[Account],
+            CADLedger[Date]
+        )
+    ),
+    computeBalance, LAMBDA(account, date_,
+        computeLedgerDelta(account, "<=" & date_) + computeLedgerDelta(account, "")
+    ),
+    IF(
+        IF(
+            COUNTIFS(CADLedger[Date], [@Date]) > 0,
+            TRUE,
+            BalanceSheetDate > [@Date]
+        ),
+        IF(
+            Mode = "Balances",
+            computeBalance(Z$4, [@Date]),
+            computeLedgerDelta(Z$4, [@Date])
+        ),
+        ""
+    )
+)
+```
+
+### Early returns and blank cells
+
+`null` and `undefined` compile to `""`. `target === null` is true for an empty cell too:
+
+```js
+const sales = ref("B2");
+const target = ref("C2");
+
+if (target === null) return null; // no target yet: leave the cell blank
+if (target === 0) return "n/a";
+return sales / target;
+```
+
+```
+=IF(C2="","",IF(C2=0,"n/a",B2/C2))
+```
+
+### Logic over whole columns
+
+Comparisons and logical operators work cell by cell, so `large || exported` is a column of `TRUE` and `FALSE`, one per row, ready for `FILTER`. Use `AND(...)` and `OR(...)` when you want a single answer for a whole range.
+
+```js
+const large = ref("Sales[Amount]") > 10000;
+const exported = ref("Sales[Region]") === "Export";
+
+return FILTER(ref("Sales[Invoice]"), large || exported, "none");
+```
+
+```
+=FILTER(Sales[Invoice],IF(Sales[Amount]>10000,TRUE,Sales[Region]="Export"),"none")
+```
+
+### Defaults and text
+
+`a ?? b` uses `b` when `a` is blank, and `+` with text joins it:
+
+```js
+const name = ref("A2") ?? "(unnamed)";
+const total = SUM(ref("B2:M2"));
+
+return name + ": " + TEXT(total, "#,##0.00");
+```
+
+```
+=IF(A2="","(unnamed)",A2)&": "&TEXT(SUM(B2:M2),"#,##0.00")
+```
+
+### One function, several tables
+
+A function called with different tables is written once for each table:
+
+```js
+function net(ledger) {
+  return SUM(ledger.DR) - SUM(ledger.CR);
+}
+
+return net(ref("CADLedger")) + net(ref("USDLedger")) * ref("USDRate");
+```
+
+```
+=LET(
+    net_CADLedger, LAMBDA(SUM(CADLedger[DR]) - SUM(CADLedger[CR])),
+    net_USDLedger, LAMBDA(SUM(USDLedger[DR]) - SUM(USDLedger[CR])),
+    net_CADLedger() + net_USDLedger() * USDRate
+)
+```
+
+### Rules for each row
+
+Arrow functions become `LAMBDA`s, so `MAP` can apply a block of `if` statements to every cell of a column:
+
+```js
+return MAP(ref("Orders[Amount]"), (amount) => {
+  if (amount === null) return null;
+  if (amount >= 1000) return "Large";
+  return "Small";
+});
+```
+
+```
+=MAP(Orders[Amount],LAMBDA(amount,IF(amount="","",IF(amount>=1000,"Large","Small"))))
+```
+
 ## Usage
 
 Requires Node.js 20 or later. Run `npm install` once.
@@ -103,7 +288,7 @@ if (!ok) console.error(formatDiagnostics(diagnostics, source, 'program.js'));
 
 ## Language
 
-The source is plain JavaScript without type annotations, read as the body of a function: `const` declarations, function declarations, and a final `return`. Excel functions are called by name. Operators keep their JavaScript meaning where Excel has the same operator, with Excel's handling of ranges, errors and blank cells. Anything outside this subset is reported with its line and column.
+The source is plain JavaScript without type annotations, read as the body of a function: `const` declarations, function declarations, `if` statements that return, and a final `return`. Excel functions are called by name, and `ref("...")` reads cells, ranges, tables and workbook names. Operators keep their JavaScript meaning, including `&&`, `||`, `??`, joining text with `+`, and `null`, with Excel's handling of ranges, errors and blank cells. Anything outside this subset is reported with its line and column.
 
 [docs/language.md](docs/language.md) describes the supported syntax, where Excel's behavior differs from JavaScript's, how the formula is generated, and the limits the compiler checks.
 
@@ -114,4 +299,4 @@ npm test              # unit tests
 npm run verify:excel  # checks formulas in Excel itself (Windows, Microsoft 365 Excel)
 ```
 
-[scripts/verify-excel.ps1](scripts/verify-excel.ps1) starts a hidden Excel and builds the ledger above in a new workbook. It checks the results 75 and 70, fills the formula down a row, and runs the division example. It also compiles a set of programs that are valid JavaScript and checks that Excel calculates the same values as Node. Finally, it confirms that Excel accepts a formula at the compiler's length and nesting limits and refuses one just past them. The workbook is closed without saving.
+[scripts/verify-excel.ps1](scripts/verify-excel.ps1) starts a hidden Excel and builds the ledger above in a new workbook. It checks the results 75 and 70, fills the formula down a row, and runs the division example. It also compiles a set of programs that are valid JavaScript, including `if` statements, logical operators, `null` and text joins, and checks that Excel calculates the same values as Node. It checks the logical operators cell by cell over a column of mixed values, and functions written for a table. Finally, it confirms that Excel accepts a formula at the compiler's length and nesting limits and refuses one just past them. The workbook is closed without saving.
