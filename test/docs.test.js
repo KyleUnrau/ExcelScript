@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import { compile } from '../src/index.js';
 import { LEDGER_FORMULA, formula } from './helpers.js';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -47,6 +48,12 @@ describe('docs/language.md', () => {
     const docs = read('../docs/language.md');
     const example = docs.match(/A function may read columns[\s\S]*?```js\n([\s\S]*?)\/\/ (=.*)\n```/);
     assert.equal(formula(example[1]), example[2]);
+  });
+
+  it('shows the formula the compiler writes for a definition', () => {
+    const docs = read('../docs/language.md');
+    const example = docs.match(/### Defining names[\s\S]*?```js\n([\s\S]*?)\/\/ (\w+): (=.*)\n```/);
+    assert.deepEqual(compile(example[1]).definitions, [{ name: example[2], formula: example[3] }]);
   });
 
   it('shows the formula the compiler writes for the if statement example', () => {

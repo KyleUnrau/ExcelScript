@@ -18,9 +18,12 @@
 //                                     body, or a branch of an if statement
 //   error   {}                        placeholder after a reported error
 //
-// A binding is { name, kind: 'const' | 'function' | 'param', owner, order, value,
-// arity, refs, loc, excelName }. Its owner is the lambda whose scope declares
-// it, or null at the top of the script. While lowering, a binding also holds
+// A binding is { name, kind: 'const' | 'function' | 'param' | 'workbook', owner,
+// order, value, arity, refs, loc, excelName }. Its owner is the lambda whose
+// scope declares it, or null at the top of the script. A workbook binding is
+// an import, and its workbookName is the name the formula uses. The top-level
+// bindings of a script that defines names have definition set; uses of them
+// and of imports are written as ref nodes, never as locals. While lowering, a binding also holds
 // its scope, a const its initializer (init), and a binding declared in a body
 // the segment of that body it belongs to (see lowerBody in lower.js).
 

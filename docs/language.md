@@ -22,6 +22,7 @@ return withTax(net);
 - A function body follows the same rules: `const` declarations, nested function declarations, `if` statements that return, and a final `return`. See [`if` statements](#if-statements).
 - The returned value may be a single value or an array, which spills into neighboring cells.
 - `"use strict";` and empty statements are allowed and ignored.
+- A program with declarations and no `return` defines names for the workbook instead of computing one value. See [Workbook names](#workbook-names).
 
 ## Values
 
@@ -79,7 +80,7 @@ return net(ledger);
 
 Relative parts of a reference move when the formula is filled or copied. `$B7:$F7` becomes `$B8:$F8` one row down, while table columns and workbook names stay put. The text is checked when the program is compiled: an unbalanced bracket, a column past `XFD`, or text that is not one of the forms above is reported. Because the reference is fixed at compile time, `ref()` cannot take a calculated value. Use `INDIRECT` or `OFFSET` for references built at calculation time.
 
-A `LAMBDA` saved in the workbook's Name Manager is called through `ref`: `ref("TaxOn")(amount)` compiles to `TaxOn(amount)`.
+A `LAMBDA` saved in the workbook's Name Manager is called through `ref`: `ref("TaxOn")(amount)` compiles to `TaxOn(amount)`. When a file of this project defines it, importing it, as in `import TaxOn from workbook/tax.js;`, lets you write `TaxOn(amount)` directly. See [Importing names](#importing-names).
 
 ## Excel functions
 
@@ -137,10 +138,52 @@ MAP(ref("A1:A3"), (x) => x * 2);         // an inline LAMBDA
 - Functions may read the constants and parameters of the scopes around them, as closures do.
 - A function may be passed as a value, as in `MAP(range, double)`, or take no parameters.
 - A call must pass exactly the declared number of arguments, because a `LAMBDA` called with the wrong number of arguments returns `#VALUE!`.
-- Recursion is reported, because `LET` cannot bind a `LAMBDA` that calls itself. A recursive function can be saved in the Name Manager and called through `ref("Name")(...)`.
+- Recursion is reported, because `LET` cannot bind a `LAMBDA` that calls itself. A recursive function can be [defined as a workbook name](#defining-names), where Excel allows recursion, and imported where it is used.
 - Default parameters, rest parameters, destructuring, `async` functions, generators and named function expressions are reported.
 
 Reading a `const` before its declaration has run is reported, as JavaScript would throw at that point. That includes reads through a function called too early, and reads in a callback that runs while the value is computed, as in `MAP`. A function may read a constant declared after it, provided it is only called after that constant exists.
+
+## Workbook names
+
+A formula that several cells share is best saved once, under a name in the workbook's Name Manager. One program defines such names, and others import them.
+
+### Defining names
+
+A program whose top level holds declarations and no `return` defines names. Each top-level `const` and function compiles to a formula of its own, which you save in the Name Manager under the same name: a function becomes a `LAMBDA`, and a `const` the formula for its value.
+
+```js
+function sumColumn(columnName, account, ledger) {
+  return SUMIFS(ledger[columnName], ledger.Account, account);
+}
+// sumColumn: =LAMBDA(columnName,account,ledger,SUMIFS(INDEX(ledger,0,XMATCH(columnName,OFFSET(ledger,-1,0,1))),INDEX(ledger,0,XMATCH("Account",OFFSET(ledger,-1,0,1))),account))
+```
+
+The CLI prints each name followed by its formula. From JavaScript, `compile` returns `definitions`, a list of `{ name, formula }` in source order, and `formula` is `null`.
+
+- The definitions are workbook names, so they refer to one another by name, in any order, and a function may call itself.
+- The name is written into the workbook as it is, so it must be one Excel accepts: not a cell address such as `A1` or `TAX2023`, not `r` or `c`, not `TRUE` or `FALSE`, and without `$`. Excel ignores case, so two definitions that differ only by case are reported, and so is a definition with the name of an Excel function, such as `rate` or `sum`.
+- Inside a definition, the rest of the language is unchanged. A nested function still becomes a `LAMBDA` bound in a `LET`.
+
+**Columns of a table parameter.** A defined function is called from other formulas, so the compiler cannot write a copy of it for each table it is given, as it does for a [local function](#references). A column of a parameter is looked up instead among the headers in the row above the range the call passes. For a table such as `CADLedger`, which stands for the table's data rows, that row is the header row, and `ledger.Account` reads the `Account` column. `INDEX` returns a range, so the column can go where Excel requires one, as in `SUMIFS`.
+
+Reaching the row above a range needs `OFFSET`, which is volatile: Excel recalculates every formula that calls the function after any change in the workbook, rather than only when its inputs change. For a large table, consider passing the columns themselves as parameters.
+
+### Importing names
+
+`import` names definitions from the file that defines them, so the program can use them by name. The formula refers to the workbook name, so the definitions must also be saved in the Name Manager:
+
+```js
+import sumLedgerTillDate from workbook/sumLedgerColumn.js;
+import { TaxOn, Rates as rates } from "./rates.js";
+```
+
+- The path is relative to the folder of the importing file. Without a file, as for standard input, it is relative to the current folder. Quotes are optional for a path without spaces, and `.js` may be left out.
+- The compiler reads the file and reports an import when the file cannot be read, has errors, returns a value rather than defining names, or does not define the name imported.
+- An imported function is called by its name, and a call must pass the number of arguments the function declares. Its arguments are passed as they are: a table such as `ref("CADLedger")` is passed as the table, ready for a defined function to read its columns.
+- An imported `const` bound to a table, such as `const ledger = ref("CADLedger");`, can name columns, as in `ledger.DR`.
+- `import name from file` imports the definition with that name. `as` gives a name another identifier in the program; the formula uses the defined name.
+- Two files may import from each other, as workbook names may refer to each other.
+- Imports go at the top level. A name defined only in the workbook, with no file, is called through `ref("Name")(...)`.
 
 ## Where Excel differs from JavaScript
 
@@ -252,9 +295,11 @@ Every diagnostic has a stable `code`:
 | `unknown-function` | A call of a name that is neither a local function nor an Excel function. |
 | `function-as-value` | An Excel function used as a value outside a call's arguments. |
 | `invalid-reference` | `ref()` without one text literal, or with text that is not a reference. |
-| `missing-return` | A script, function or `if` branch without a final `return`, or a `return` with no value. |
+| `missing-return` | A script, function or `if` branch without a final `return`, or a `return` with no value. A script with declarations and no `return` [defines names](#defining-names) instead. |
+| `invalid-import` | An `import` from a file that cannot be read, has errors, returns a value, or does not define the name; or one that is not at the top level, imports a namespace, or names an Excel function or something Excel would not accept as a name. |
+| `invalid-name` | A definition whose name Excel would not accept, or that is the name of an Excel function. |
 | `unreachable-code` | Code after the `return`. |
-| `duplicate-declaration` | A second declaration of a name in one scope. |
+| `duplicate-declaration` | A second declaration of a name in one scope, including an imported name, or two definitions that differ only by case. |
 | `used-before-declaration` | A `const` read before its declaration has run, including one declared after an `if` that returns. |
 | `recursive-function` | A function that calls itself, directly or through other functions. |
 | `argument-count` | A call of a local function with the wrong number of arguments. |
@@ -262,7 +307,7 @@ Every diagnostic has a stable `code`:
 | `null-arithmetic` | `null` or `undefined` in a calculation, where Excel's `""` would be `#VALUE!`. |
 | `text-too-long`, `too-many-arguments`, `too-many-parameters`, `formula-too-long`, `nesting-too-deep` | An Excel limit; see [Limits](#limits). |
 | `too-complex` | An expression nested thousands of levels deep, beyond what the compiler can walk. A chain of operators such as `a + b + c + ...` is not nested in this sense, and compiles at any length Excel allows. |
-| `unused-binding` (warning) | A `const` or function nothing uses. It is left out of the formula. Not reported in a scope with errors, where an error may hide a use. |
+| `unused-binding` (warning) | A `const`, function or import nothing uses. It is left out of the formula. Definitions are never reported, since other formulas use them. Not reported in a scope with errors, where an error may hide a use. |
 
 ## Not in this release
 

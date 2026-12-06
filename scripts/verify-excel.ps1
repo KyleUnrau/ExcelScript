@@ -37,6 +37,13 @@ function Get-FormulaFromSource([string] $Source) {
     return $null
 }
 
+# Compiles source text that defines names. Returns its { name, formula } list.
+function Get-DefinitionsFromSource([string] $Source) {
+    $result = ($Source | & node $cli --json) -join "`n" | ConvertFrom-Json
+    if (-not $result.ok -or $null -eq $result.definitions) { throw "excelscript could not compile the definitions: $Source" }
+    return $result.definitions
+}
+
 Add-Type -Namespace ExcelScript -Name Native -MemberDefinition @'
 [DllImport("user32.dll")]
 public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -147,6 +154,40 @@ try {
     $excel.Calculate()
     Test-Equal 'filled-down formula looks up $B19:$D19 and keeps the table and name references' $sheet.Range('A19').Formula2 $ledger.Replace('$B18:$D18', '$B19:$D19')
     Test-Equal 'filled-down formula calculates the balance of the account in row 19' $sheet.Range('A19').Value2 500.0
+
+    # A function defined as a workbook name finds the columns of the table a
+    # formula passes it by their headers, and a formula that imports the
+    # function from its file calls it by name.
+    $definitionSource = @'
+function sumColumn(columnName, account, ledger, cutoff) {
+    const dated = SUMIFS(ledger[columnName], ledger.Account, account, ledger["Date"], "<=" + cutoff);
+    const undated = SUMIFS(ledger[columnName], ledger.Account, account, ledger["Date"], "");
+    return dated + undated;
+}
+'@
+    $definitions = Get-DefinitionsFromSource $definitionSource
+    foreach ($definition in $definitions) { $workbook.Names.Add($definition.name, $definition.formula) | Out-Null }
+    $definitionFolder = Join-Path ([System.IO.Path]::GetTempPath()) "excelscript-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $definitionFolder | Out-Null
+    $definitionFile = Join-Path $definitionFolder 'sumColumn.js'
+    [System.IO.File]::WriteAllText($definitionFile, $definitionSource)
+    $importing = Get-FormulaFromSource ("import sumColumn from `"$($definitionFile.Replace('\', '/'))`";`n" + @'
+const ledger = ref("CADLedger");
+const cutoff = ref("NetIncomeDate");
+const names = ref("$B18:$D18");
+const account = XLOOKUP(true, LEN(names) > 0, names);
+return sumColumn("DR", account, ledger, cutoff) - sumColumn("CR", account, ledger, cutoff);
+'@)
+    Remove-Item -Recurse -Force $definitionFolder
+    if ($null -eq $importing) { throw 'excelscript could not compile the formula that imports sumColumn' }
+    Write-Host "Defined sumColumn: $($definitions[0].formula)"
+    Write-Host "Importing formula: $importing"
+    $sheet.Range('E18').Formula2 = $importing
+    $sheet.Range('E18:E19').FillDown() | Out-Null
+    $excel.Calculate()
+    Test-Equal 'a formula calling a defined LAMBDA by name gives the ledger balance, 70' $sheet.Range('E18').Value2 70.0
+    Test-Equal 'filled down, the defined LAMBDA gives the balance of the account in row 19' $sheet.Range('E19').Value2 500.0
+    $sheet.Range('E18:E19').ClearContents() | Out-Null
 
     $sheet.Range('B1').Formula2 = $division
     $sheet.Range('A1').Value2 = 0

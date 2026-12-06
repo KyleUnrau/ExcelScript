@@ -24,6 +24,18 @@ export function looksLikeR1C1(name) {
 }
 
 /**
+ * Why Excel would not accept an identifier as a workbook name, or undefined
+ * when it would. Imports and definitions are written into formulas by name.
+ */
+export function workbookNameProblem(name) {
+  if (!NAME.test(name)) return 'a workbook name starts with a letter, _ or \\ and holds only letters, digits, _, . and \\';
+  if (looksLikeCell(name)) return 'it reads as a cell address';
+  if (looksLikeR1C1(name)) return 'it reads as an R1C1 reference';
+  if (/^(?:TRUE|FALSE)$/i.test(name)) return 'it is a logical value';
+  return undefined;
+}
+
+/**
  * Checks reference text. Returns { ok: true, names } where names lists the
  * workbook and table names the reference mentions, or { ok: false, reason }.
  */

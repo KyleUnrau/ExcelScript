@@ -295,15 +295,17 @@ From JavaScript:
 ```js
 import { compile, formatDiagnostics } from 'excelscript';
 
-const { ok, formula, diagnostics } = compile(source, { format: 'compact' }); // or 'pretty'
+const { ok, formula, diagnostics } = compile(source, { format: 'compact', filename: 'program.js' }); // or 'pretty'
 if (!ok) console.error(formatDiagnostics(diagnostics, source, 'program.js'));
 ```
 
-`formula` is `null` when any diagnostic is an error. Each diagnostic has a `severity` (`error` or `warning`), a `code`, a `message`, an optional `hint`, and 1-based `line`, `column`, `endLine` and `endColumn`.
+`filename` is optional: imports are relative to its folder, or to the current folder without it. `formula` is `null` when any diagnostic is an error. A program with declarations and no `return` defines names for the workbook's Name Manager: the result then has `definitions`, a list of `{ name, formula }`, in place of `formula`, and the CLI prints each name followed by its formula. Each diagnostic has a `severity` (`error` or `warning`), a `code`, a `message`, an optional `hint`, and 1-based `line`, `column`, `endLine` and `endColumn`.
 
 ## Language
 
 The source is plain JavaScript without type annotations, read as the body of a function: `const` declarations, function declarations, `if` statements that return, and a final `return`. Excel functions are called by name, and `ref("...")` reads cells, ranges, tables and workbook names. Operators keep their JavaScript meaning, including `&&`, `||`, `??`, joining text with `+`, and `null`, with Excel's handling of ranges, errors and blank cells. Anything outside this subset is reported with its line and column.
+
+A program without a `return` defines names instead: each `const` and function becomes a formula of its own, such as a `LAMBDA` to save in the Name Manager. Another program uses them after importing them from that file, as in `import sumLedgerTillDate from workbook/sumLedgerColumn.js;`, and the compiler checks that the file defines them.
 
 [docs/language.md](docs/language.md) describes the supported syntax, where Excel's behavior differs from JavaScript's, how the formula is generated, and the limits the compiler checks.
 
@@ -314,4 +316,4 @@ npm test              # unit tests
 npm run verify:excel  # checks formulas in Excel itself (Windows, Microsoft 365 Excel)
 ```
 
-[scripts/verify-excel.ps1](scripts/verify-excel.ps1) starts a hidden Excel and builds the ledger above in a new workbook. It checks the results 75 and 70, fills the formula down a row, and runs the division example. It also compiles a set of programs that are valid JavaScript, including `if` statements, logical operators, `null` and text joins, and checks that Excel calculates the same values as Node. It checks the logical operators cell by cell over a column of mixed values, and functions written for a table. Finally, it confirms that Excel accepts a formula at the compiler's length and nesting limits and refuses one just past them. The workbook is closed without saving.
+[scripts/verify-excel.ps1](scripts/verify-excel.ps1) starts a hidden Excel and builds the ledger above in a new workbook. It checks the results 75 and 70, fills the formula down a row, and runs the division example. It saves a compiled `LAMBDA` in the Name Manager and checks that a formula importing it gives the same balances. It also compiles a set of programs that are valid JavaScript, including `if` statements, logical operators, `null` and text joins, and checks that Excel calculates the same values as Node. It checks the logical operators cell by cell over a column of mixed values, and functions written for a table. Finally, it confirms that Excel accepts a formula at the compiler's length and nesting limits and refuses one just past them. The workbook is closed without saving.
