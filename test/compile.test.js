@@ -229,6 +229,36 @@ describe('table columns', () => {
     it(`${source} -> ${expected}`, () => assert.equal(formula(source), expected));
   }
 
+  it('may be read from a parameter: the function is written for the table each call passes', () => {
+    assert.equal(
+      formula('const a = ref("CADLedger");\nfunction total(t, k) { return SUM(t.DR) * k; }\nreturn total(a, 2) + total(a, 3);'),
+      '=LET(total,LAMBDA(k,SUM(CADLedger[DR])*k),total(2)+total(3))',
+    );
+    assert.equal(
+      formula('function total(t) { return ROWS(t) + SUM(t["Net Amount"]); }\nreturn total(ref("Sales"));'),
+      '=LET(total,LAMBDA(ROWS(Sales)+SUM(Sales[[Net Amount]])),total())',
+    );
+  });
+
+  it('write one copy of the function per table, named after it', () => {
+    assert.equal(
+      formula('function total(t) { return SUM(t.DR) - SUM(t.CR); }\nreturn total(ref("CADLedger")) + total(ref("USDLedger"));'),
+      '=LET(total_CADLedger,LAMBDA(SUM(CADLedger[DR])-SUM(CADLedger[CR])),' +
+        'total_USDLedger,LAMBDA(SUM(USDLedger[DR])-SUM(USDLedger[CR])),total_CADLedger()+total_USDLedger())',
+    );
+  });
+
+  it('follow a table passed on from one function to another, and into nested functions', () => {
+    assert.equal(
+      formula('function side(t, k) { return SUM(t.DR) * k; }\nfunction both(t) { return side(t, 1) + side(t, 2); }\nreturn both(ref("CADLedger"));'),
+      '=LET(side,LAMBDA(k,SUM(CADLedger[DR])*k),both,LAMBDA(side(1)+side(2)),both())',
+    );
+    assert.equal(
+      formula('function outer(t) { function inner(x) { return SUM(t.DR) * x; } return inner(1) + inner(2); }\nreturn outer(ref("CADLedger"));'),
+      '=LET(outer,LAMBDA(LET(inner,LAMBDA(x,SUM(CADLedger[DR])*x),inner(1)+inner(2))),outer())',
+    );
+  });
+
   it('count as uses of the const that names the table', () => {
     assert.deepEqual(compile('const t = ref("CADLedger"); return SUM(t.DR);').diagnostics, []);
   });

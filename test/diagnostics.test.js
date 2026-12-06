@@ -230,10 +230,22 @@ describe('table columns', () => {
     assert.equal(found.hint, 'To read the DR column, write ledger.DR, ledger["DR"], or ref("CADLedger[DR]").');
   });
 
-  it('refuse columns of a parameter, which holds a value rather than a table', () => {
-    const found = error('function f(t) { return SUM(t.DR); }\nreturn f(ref("CADLedger"));');
-    assert.match(found.message, /parameter holds a value, not a table/);
-    assert.match(found.hint, /Pass the column itself/);
+  it('refuse columns of a parameter when the function is given something other than a table', () => {
+    for (const source of [
+      'function f(t) { return SUM(t.DR); }\nreturn f(ref("CADLedger")) + f(ref("A1:B2"));',
+      'function f(t) { return SUM(t.DR); }\nreturn MAP(ref("A1:A2"), f);',
+    ]) {
+      const found = error(source);
+      assert.equal(found.code, 'unsupported-syntax');
+      assert.equal(at(found), '1:28');
+      assert.match(found.message, /only be read when the function is given a table/);
+      assert.match(found.hint, /writes a copy of the function/);
+    }
+  });
+
+  it('report a problem in a function written for two tables once', () => {
+    const found = errors('function f(t) { return SUM(t.DR) + missing; }\nreturn f(ref("A")) + f(ref("B"));');
+    assert.deepEqual(found.map((item) => `${item.code} ${at(item)}`), ['unknown-identifier 1:36']);
   });
 
   it('refuse other property access', () => {
@@ -284,22 +296,18 @@ describe('a first draft with several problems', () => {
     '}',
   ].join('\n');
 
-  it('reports the parameter columns and the missing return, and nothing else', () => {
+  it('reports the column named by a variable and the missing return, and nothing else', () => {
     const found = compile(source).diagnostics;
     assert.deepEqual(found.map((item) => `${item.severity} ${item.code} ${at(item)}`), [
       'error unsupported-syntax 5:17',
-      'error unsupported-syntax 5:29',
-      'error unsupported-syntax 5:58',
       'error missing-return 7:5',
     ]);
   });
 
-  it('compiles once the columns are read outside the function and null is returned last', () => {
-    const fixed = source
-      .replace('function delta(dateCriteria, ledger) {', 'function delta(dateCriteria) {')
-      .replace('ledger[DR]', 'ledger.DR')
-      .replaceAll(', ledger);', ');')
-      .concat('\nreturn null;');
+  it('compiles once the column is named with a string and null is returned last', () => {
+    // delta reads columns of its ledger parameter, and every call passes the
+    // ledger table, so the LAMBDA is written for that table.
+    const fixed = source.replace('ledger[DR]', 'ledger["DR"]').concat('\nreturn null;');
     assert.equal(
       formula(fixed),
       '=LET(delta_,LAMBDA(dateCriteria,SUMIFS(CADLedger[DR],CADLedger[Account],Z$4,CADLedger[Date],dateCriteria)),' +

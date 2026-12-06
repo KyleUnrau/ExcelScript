@@ -26,6 +26,12 @@ describe('docs/language.md', () => {
     assert.equal(formula(program), '=LET(withTax,LAMBDA(amount,amount*(1+TaxRate)),withTax(SUM(Sales[Net])))');
   });
 
+  it('shows the formula the compiler writes for a function that reads columns of a parameter', () => {
+    const docs = read('../docs/language.md');
+    const example = docs.match(/A function may read columns[\s\S]*?```js\n([\s\S]*?)\/\/ (=.*)\n```/);
+    assert.equal(formula(example[1]), example[2]);
+  });
+
   it('shows the formula the compiler writes for the if statement example', () => {
     const docs = read('../docs/language.md');
     const example = docs.match(/### `if` statements[\s\S]*?```js\n([\s\S]*?)\/\/ (=.*)\n```/);

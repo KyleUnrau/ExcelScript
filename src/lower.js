@@ -112,13 +112,55 @@ class Scope {
 export function lowerScript(program, diagnostics) {
   const lowerer = new Lowerer(diagnostics);
   const body = lowerer.lowerBody(program.body, new Scope(null, null), { kind: 'script', node: program });
+  lowerer.finishSpecializations();
   return { body, referenceNames: lowerer.referenceNames };
 }
+
+// Stands for the script itself in the graph of which function uses which.
+const SCRIPT = { name: '(script)' };
 
 class Lowerer {
   constructor(diagnostics) {
     this.diagnostics = diagnostics;
     this.referenceNames = new Set();
+    // The local function whose body is being lowered, or SCRIPT.
+    this.currentFunction = SCRIPT;
+    // [user, used] pairs: the function, or SCRIPT, that uses a local function.
+    this.functionUses = [];
+    // Errors that only apply if their function is used: { owner, report }.
+    this.deferredErrors = [];
+    this.specialized = [];
+    this.tableParameterCache = new Map();
+  }
+
+  // A function that reads columns from a parameter is only correct for the
+  // calls that pass it a table, and those calls use copies of it written for
+  // their tables. The original is only reported, and only written into the
+  // formula, if something uses it directly. Copies get the table's name when
+  // a function has more than one version.
+  finishSpecializations() {
+    const graph = new Map();
+    for (const [user, used] of this.functionUses) {
+      if (!graph.has(user)) graph.set(user, []);
+      graph.get(user).push(used);
+    }
+    const live = new Set([SCRIPT]);
+    const stack = [SCRIPT];
+    while (stack.length > 0) {
+      for (const next of graph.get(stack.pop()) ?? []) {
+        if (!live.has(next)) {
+          live.add(next);
+          stack.push(next);
+        }
+      }
+    }
+    for (const { owner, report } of this.deferredErrors) if (live.has(owner)) report();
+    for (const original of this.specialized) {
+      if (original.specializations.size === 1 && !live.has(original)) continue;
+      for (const copy of original.specializations.values()) {
+        copy.name = [original.name, ...copy.tables.values()].join('_');
+      }
+    }
   }
 
   unsupported(node, message, hint) {
@@ -199,7 +241,11 @@ class Lowerer {
             if (!binding) continue;
             binding.segment = segments.length - 1;
             if (statement.kind === 'const') binding.init = declarator.init;
-            if (isFunctionNode(declarator.init)) binding.arity = declarator.init.params.length;
+            if (isFunctionNode(declarator.init)) {
+              binding.arity = declarator.init.params.length;
+              binding.fnNode = declarator.init;
+            }
+            binding.siblings = bindings;
             bindings.push(binding);
             pending.push({ binding, node: declarator.init });
           }
@@ -209,6 +255,8 @@ class Lowerer {
           if (!binding) break;
           binding.segment = 0;
           binding.arity = statement.params.length;
+          binding.fnNode = statement;
+          binding.siblings = bindings;
           bindings.push(binding);
           pending.push({ binding, node: statement });
           break;
@@ -255,7 +303,7 @@ class Lowerer {
 
     for (const { binding, node } of pending) {
       if (!node) binding.value = ERROR; // let x; already reported
-      else if (node.type === 'FunctionDeclaration' || isFunctionNode(node)) binding.value = this.lowerFunction(node, scope, binding.name);
+      else if (node.type === 'FunctionDeclaration' || isFunctionNode(node)) binding.value = this.lowerFunction(node, scope, binding.name, binding);
       else binding.value = this.lowerExpression(node, scope);
     }
 
@@ -516,7 +564,22 @@ class Lowerer {
     visit(statement);
   }
 
-  lowerFunction(node, scope, name) {
+  // binding is the local function being lowered, if it has one. A copy
+  // written for tables has binding.tables, which maps parameter positions to
+  // table names: those parameters are not LAMBDA parameters, and read as the
+  // table.
+  lowerFunction(node, scope, name, binding) {
+    if (!binding) return this.lowerFunctionBody(node, scope, name, undefined);
+    const previous = this.currentFunction;
+    this.currentFunction = binding;
+    try {
+      return this.lowerFunctionBody(node, scope, name, binding.tables);
+    } finally {
+      this.currentFunction = previous;
+    }
+  }
+
+  lowerFunctionBody(node, scope, name, tables) {
     if (node.async || node.generator) {
       return this.unsupported(node, 'Async functions and generators are not supported.');
     }
@@ -537,7 +600,9 @@ class Lowerer {
         continue;
       }
       const binding = this.declare(inner, param, 'param', lambda.params.length);
-      if (binding) lambda.params.push(binding);
+      const table = tables?.get(node.params.indexOf(param));
+      if (binding && table) binding.table = table;
+      else if (binding) lambda.params.push(binding);
     }
     if (node.params.length > LIMITS.lambdaParameters) {
       this.diagnostics.error(
@@ -624,11 +689,13 @@ class Lowerer {
     }
     if (object.type === 'Identifier' && scope.lookup(object.name)?.kind === 'param') {
       scope.lookup(object.name).refs++;
-      return this.unsupported(
+      const report = () => this.unsupported(
         node,
-        'A parameter holds a value, not a table, so its columns cannot be read by name.',
-        'Pass the column itself, as in f(ref("Table1[Amount]")), or read it with ref inside the function.',
+        'A parameter\'s columns can only be read when the function is given a table, and here it is given another value.',
+        'Pass ref("Table") or a const bound to it, and the compiler writes a copy of the function that reads that table. Calling the function some other way, or passing it as a value, uses it without a table.',
       );
+      this.deferredErrors.push({ owner: this.currentFunction, report });
+      return ERROR;
     }
     return this.unsupported(node, 'Property access is not supported.');
   }
@@ -639,6 +706,7 @@ class Lowerer {
     let call = node;
     if (node.type === 'Identifier') {
       const binding = scope.lookup(node.name);
+      if (binding?.table) return binding.table;
       if (binding?.kind !== 'const' || !binding.init) return undefined;
       call = binding.init;
       scope = binding.scope;
@@ -780,8 +848,13 @@ class Lowerer {
 
   lowerIdentifier(node, scope, context) {
     const binding = scope.lookup(node.name);
+    if (binding?.table) {
+      binding.refs++;
+      return this.lowerReferenceText(binding.table, node, node);
+    }
     if (binding) {
       binding.refs++;
+      if (binding.fnNode) this.functionUses.push([this.currentFunction, binding]);
       return { kind: 'local', binding, loc: node.loc };
     }
     const fn = lookupExcelFunction(node.name);
@@ -876,6 +949,9 @@ class Lowerer {
       const binding = scope.lookup(callee.name);
       if (binding) {
         binding.refs++;
+        const tables = this.tablesPassed(binding, node, scope);
+        if (tables.size > 0) return this.lowerSpecializedCall(binding, tables, node, scope);
+        if (binding.fnNode) this.functionUses.push([this.currentFunction, binding]);
         const args = this.lowerArguments(node, scope);
         this.checkArity(binding.name, binding.arity, args.length, node);
         return { kind: 'apply', callee: { kind: 'local', binding, loc: callee.loc }, args, loc: node.loc };
@@ -900,6 +976,98 @@ class Lowerer {
       return this.unsupported(callee, 'Only local functions, Excel functions, and ref("Name") can be called.');
     }
     return { kind: 'apply', callee: target, args: this.lowerArguments(node, scope), loc: node.loc };
+  }
+
+  // The arguments of a call that are tables, by position, where the function
+  // reads columns from that parameter: those calls use a copy of the function
+  // written for the tables.
+  tablesPassed(binding, node, scope) {
+    const tables = new Map();
+    if (!binding.fnNode || node.arguments.some((arg) => arg.type === 'SpreadElement')) return tables;
+    node.arguments.forEach((arg, i) => {
+      if (i >= binding.fnNode.params.length) return;
+      const table = this.tableName(arg, scope);
+      if (table && this.readsColumns(binding.fnNode, i, binding.scope)) tables.set(i, table);
+    });
+    return tables;
+  }
+
+  lowerSpecializedCall(binding, tables, node, scope) {
+    this.checkArity(binding.name, binding.arity, node.arguments.length, node);
+    const copy = this.specialize(binding, tables);
+    copy.refs++;
+    this.functionUses.push([this.currentFunction, copy]);
+    const args = [];
+    node.arguments.forEach((arg, i) => {
+      if (!tables.has(i)) args.push(this.lowerExpression(arg, scope, { asArgument: true }));
+      else if (arg.type === 'Identifier') scope.lookup(arg.name).refs++;
+    });
+    return { kind: 'apply', callee: { kind: 'local', binding: copy, loc: node.callee.loc }, args, loc: node.loc };
+  }
+
+  // The copy of a function for these tables, bound next to the function. A
+  // call inside the copy that passes the same tables on gets its own copy in
+  // turn.
+  specialize(original, tables) {
+    const key = [...tables].map(([i, table]) => `${i}:${table.toUpperCase()}`).join(',');
+    if (!original.specializations) {
+      original.specializations = new Map();
+      this.specialized.push(original);
+    }
+    let copy = original.specializations.get(key);
+    if (copy) return copy;
+    copy = {
+      ...original,
+      value: null,
+      arity: original.arity - tables.size,
+      refs: 0,
+      excelName: null,
+      tables,
+      specializations: undefined,
+    };
+    original.specializations.set(key, copy);
+    original.siblings.push(copy);
+    copy.value = this.lowerFunction(original.fnNode, original.scope, original.name, copy);
+    return copy;
+  }
+
+  // True when a function reads columns from its parameter at this position,
+  // or passes the parameter on to a function that does. It looks at the
+  // syntax, before the function is lowered; scope resolves the functions it
+  // calls that it does not declare itself.
+  readsColumns(fnNode, index, scope) {
+    const key = `${fnNode.start}:${index}`;
+    const cache = this.tableParameterCache;
+    if (cache.has(key)) return cache.get(key);
+    cache.set(key, false); // a function that passes the parameter to itself
+    const param = fnNode.params[index];
+    if (param?.type !== 'Identifier') return false;
+    const name = param.name;
+    const own = new Map();
+    for (const statement of fnNode.body.type === 'BlockStatement' ? fnNode.body.body : []) {
+      if (statement.type === 'FunctionDeclaration') own.set(statement.id.name, statement);
+      if (statement.type === 'VariableDeclaration') {
+        for (const declarator of statement.declarations) {
+          if (declarator.id.type === 'Identifier' && isFunctionNode(declarator.init)) own.set(declarator.id.name, declarator.init);
+        }
+      }
+    }
+    const resolve = (callee) => own.get(callee) ?? scope.lookup(callee)?.fnNode;
+    const found = someNode(fnNode.body, (node) => {
+      if (isFunctionNode(node) || node.type === 'FunctionDeclaration') {
+        return node.params.some((other) => other.type === 'Identifier' && other.name === name) ? 'skip' : false;
+      }
+      if (node.type === 'MemberExpression' && node.object.type === 'Identifier' && node.object.name === name) return true;
+      if (node.type === 'CallExpression' && node.callee.type === 'Identifier') {
+        const target = resolve(node.callee.name);
+        return Boolean(target) && node.arguments.some(
+          (arg, i) => arg.type === 'Identifier' && arg.name === name && this.readsColumns(target, i, scope),
+        );
+      }
+      return false;
+    });
+    cache.set(key, found);
+    return found;
   }
 
   checkArity(name, expected, actual, node) {
@@ -1038,6 +1206,20 @@ function truthy(value) {
 function bindValue(name, value, scope, loc, build) {
   const binding = { name, kind: 'const', owner: scope.owner, order: 0, value, arity: null, refs: 0, loc, excelName: null };
   return { kind: 'block', bindings: [binding], result: build({ kind: 'local', binding, loc }), loc };
+}
+
+// True when test returns true for node or a node inside it. test returns
+// 'skip' to leave out what is inside a node.
+function someNode(node, test) {
+  if (Array.isArray(node)) return node.some((item) => someNode(item, test));
+  if (!node || typeof node.type !== 'string') return false;
+  const result = test(node);
+  if (result === true) return true;
+  if (result === 'skip') return false;
+  for (const [key, value] of Object.entries(node)) {
+    if (key !== 'loc' && value && typeof value === 'object' && someNode(value, test)) return true;
+  }
+  return false;
 }
 
 function newSegment(first) {

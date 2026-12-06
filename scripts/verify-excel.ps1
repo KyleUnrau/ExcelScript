@@ -265,6 +265,19 @@ try {
     $sheet.Range('B3').Formula2 = $columns
     $excel.Calculate()
     Test-Equal "table columns: $columns" $sheet.Range('B3').Value2 1610.0
+
+    # A function that reads columns of a parameter is written for the table
+    # each call passes, as a LAMBDA without that parameter.
+    $specialized = @{
+        'function net(t) { return SUM(t.DR) - SUM(t["CR"]); } return net(ref("CADLedger"));' = 610.0
+        'const l = ref("CADLedger"); function side(t, k) { return SUM(t["Net [#1]"]) * k; } function both(t) { return side(t, 1) + side(t, 2); } return both(l);' = 3000.0
+    }
+    foreach ($program in $specialized.Keys) {
+        $formula = Get-FormulaFromSource $program
+        $sheet.Range('B5').Formula2 = $formula
+        $excel.Calculate()
+        Test-Equal "table parameter: $formula" $sheet.Range('B5').Value2 $specialized[$program]
+    }
 } finally {
     if ($workbook) { $workbook.Close($false) }
     $excel.Quit()

@@ -56,7 +56,19 @@ ledger.DR                   // CADLedger[DR]
 ledger["Opening Balance"]   // CADLedger[[Opening Balance]]
 ```
 
-`ledger[DR]` is reported, because in JavaScript it reads the property named by the value of a variable `DR`. A parameter holds a value rather than a table, so a function cannot read columns of a table passed to it: pass the columns themselves, or read them with `ref` inside the function.
+`ledger[DR]` is reported, because in JavaScript it reads the property named by the value of a variable `DR`.
+
+A function may read columns of a table passed to it. In Excel, a `LAMBDA` parameter holds values without column names, so the compiler writes the function for the table instead: when a call passes a table, as `ref("Table")` or a `const` bound to one, the call uses a copy of the function in which that parameter is the table. That also applies when the function passes the parameter on to another function that reads its columns.
+
+```js
+const ledger = ref("CADLedger");
+function net(t) { return SUM(t.DR) - SUM(t.CR); }
+return net(ledger);
+// =LET(net,LAMBDA(SUM(CADLedger[DR])-SUM(CADLedger[CR])),net())
+```
+
+- A function called with two tables is written twice, as `net_CADLedger` and `net_USDLedger`.
+- The function is only written as it stands, without a table, when something calls it with another value or uses it as a value, as in `MAP(range, net)`. Reading a column of the parameter is then reported.
 
 Relative parts of a reference move when the formula is filled or copied. `$B7:$F7` becomes `$B8:$F8` one row down, while table columns and workbook names stay put. The text is checked when the program is compiled: an unbalanced bracket, a column past `XFD`, or text that is not one of the forms above is reported. Because the reference is fixed at compile time, `ref()` cannot take a calculated value. Use `INDIRECT` or `OFFSET` for references built at calculation time.
 

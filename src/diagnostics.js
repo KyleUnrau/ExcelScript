@@ -4,9 +4,12 @@
 export class DiagnosticBag {
   constructor() {
     this.items = [];
+    this.seen = new Set();
+    this.errorsReported = 0;
   }
 
   error(code, message, loc, hint) {
+    this.errorsReported++;
     this.add('error', code, message, loc, hint);
   }
 
@@ -23,15 +26,21 @@ export class DiagnosticBag {
       diagnostic.endColumn = loc.end.column + 1;
     }
     if (hint) diagnostic.hint = hint;
+    // A function written once per table is lowered once per table, so the
+    // same problem in its body can be found more than once.
+    const key = JSON.stringify(diagnostic);
+    if (this.seen.has(key)) return;
+    this.seen.add(key);
     this.items.push(diagnostic);
   }
 
   get hasErrors() {
-    return this.errorCount > 0;
+    return this.errorsReported > 0;
   }
 
+  /** Errors reported so far, counting a repeat of an earlier one. */
   get errorCount() {
-    return this.items.filter((item) => item.severity === 'error').length;
+    return this.errorsReported;
   }
 
   sorted() {
