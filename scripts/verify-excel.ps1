@@ -267,10 +267,14 @@ try {
     Test-Equal "table columns: $columns" $sheet.Range('B3').Value2 1610.0
 
     # A function that reads columns of a parameter is written for the table
-    # each call passes, as a LAMBDA without that parameter.
+    # each call passes, as a LAMBDA without that parameter. A column named by
+    # a parameter is looked up among the headers, and SUMIFS takes it as a
+    # range, also through a LET step.
     $specialized = @{
         'function net(t) { return SUM(t.DR) - SUM(t["CR"]); } return net(ref("CADLedger"));' = 610.0
         'const l = ref("CADLedger"); function side(t, k) { return SUM(t["Net [#1]"]) * k; } function both(t) { return side(t, 1) + side(t, 2); } return both(l);' = 3000.0
+        'function sumColumn(name, t) { return SUMIFS(t[name], t.Account, "Cash"); } const l = ref("CADLedger"); return sumColumn("DR", l) - sumColumn("CR", l);' = 110.0
+        'function sumColumn(name, t) { const amounts = t[name]; return SUMIFS(amounts, t.Account, "Cash") + SUMIFS(amounts, t.Account, "Other"); } const l = ref("CADLedger"); return sumColumn("DR", l) - sumColumn("CR", l);' = 610.0
     }
     foreach ($program in $specialized.Keys) {
         $formula = Get-FormulaFromSource $program

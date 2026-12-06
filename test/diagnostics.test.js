@@ -226,8 +226,8 @@ describe('table columns', () => {
   it('explain a column named by a variable', () => {
     const found = error('const ledger = ref("CADLedger");\nreturn SUM(ledger[DR]);');
     assert.equal(found.code, 'unsupported-syntax');
-    assert.equal(found.message, '`ledger[DR]` reads the property named by the value of `DR`, which is not a column name.');
-    assert.equal(found.hint, 'To read the DR column, write ledger.DR, ledger["DR"], or ref("CADLedger[DR]").');
+    assert.equal(found.message, '`DR` is not declared, so `ledger[DR]` has no column name to read.');
+    assert.equal(found.hint, 'To read the DR column, write ledger.DR, ledger["DR"], or ref("CADLedger[DR]"). To name the column with a value, declare `DR`.');
   });
 
   it('refuse columns of a parameter when the function is given something other than a table', () => {
