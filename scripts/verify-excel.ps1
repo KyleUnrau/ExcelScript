@@ -128,25 +128,25 @@ try {
     $table = $sheet.ListObjects.Add(1, $sheet.Range('H1:K5'), [Type]::Missing, 1)
     $table.Name = 'CADLedger'
     $sheet.Range('M1').Value2 = $cutoff
-    $workbook.Names.Add('BalanceSheetDate', "='$($sheet.Name)'!`$M`$1") | Out-Null
+    $workbook.Names.Add('NetIncomeDate', "='$($sheet.Name)'!`$M`$1") | Out-Null
 
-    # Lookup rows: the account comes after a blank cell. Row 8 is for the fill-down check.
-    $sheet.Range('C7').Value2 = 'Cash'
-    $sheet.Range('D7').Value2 = 'Other'
-    $sheet.Range('D8').Value2 = 'Other'
+    # Lookup rows: the account comes after a blank cell. Row 19 is for the fill-down check.
+    $sheet.Range('C18').Value2 = 'Cash'
+    $sheet.Range('D18').Value2 = 'Other'
+    $sheet.Range('D19').Value2 = 'Other'
 
-    $sheet.Range('A7').Formula2 = $ledger
+    $sheet.Range('A18').Formula2 = $ledger
     $excel.Calculate()
-    Test-Equal 'ledger balance is 75' $sheet.Range('A7').Value2 75.0
+    Test-Equal 'ledger balance is 75' $sheet.Range('A18').Value2 75.0
 
     $sheet.Range('K3').Value2 = 30
     $excel.Calculate()
-    Test-Equal 'ledger balance recalculates to 70 when the undated credit is 30' $sheet.Range('A7').Value2 70.0
+    Test-Equal 'ledger balance recalculates to 70 when the undated credit is 30' $sheet.Range('A18').Value2 70.0
 
-    $sheet.Range('A7:A8').FillDown() | Out-Null
+    $sheet.Range('A18:A19').FillDown() | Out-Null
     $excel.Calculate()
-    Test-Equal 'filled-down formula looks up $B8:$F8 and keeps the table and name references' $sheet.Range('A8').Formula2 $ledger.Replace('$B7:$F7', '$B8:$F8')
-    Test-Equal 'filled-down formula calculates the balance of the account in row 8' $sheet.Range('A8').Value2 500.0
+    Test-Equal 'filled-down formula looks up $B19:$D19 and keeps the table and name references' $sheet.Range('A19').Formula2 $ledger.Replace('$B18:$D18', '$B19:$D19')
+    Test-Equal 'filled-down formula calculates the balance of the account in row 19' $sheet.Range('A19').Value2 500.0
 
     $sheet.Range('B1').Formula2 = $division
     $sheet.Range('A1').Value2 = 0

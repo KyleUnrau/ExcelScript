@@ -4,60 +4,75 @@ Write a worksheet calculation as a small JavaScript program, then compile it int
 
 ## Example
 
-The source, [examples/ledger-balance.js](examples/ledger-balance.js), reads the first account name in `$B7:$F7`. It sums that account's debits and credits in the `CADLedger` table up to `BalanceSheetDate`, includes undated entries once, and returns debits minus credits:
+The source, [examples/ledger-balance.js](examples/ledger-balance.js), reads the first account name in `$B18:$D18`. It sums that account's debits and credits in the `CADLedger` table up to `NetIncomeDate`, includes undated entries once, and returns debits minus credits:
 
 ```js
-// Account balance from the CADLedger table, as of BalanceSheetDate.
-// Put the formula in a row whose B:F cells hold the account name.
-const names = ref("$B7:$F7");
+// Account balance from the CADLedger table, as of NetIncomeDate.
+// Put the formula in a row whose B:D cells hold the account name.
+const ledger = ref("CADLedger");
+const cutoff = ref("NetIncomeDate");
+const names = ref("$B18:$D18");
 const account = XLOOKUP(true, LEN(names) > 0, names);
-const accounts = ref("CADLedger[Account]");
-const dates = ref("CADLedger[Date]");
-const cutoff = ref("BalanceSheetDate");
 
-function sumSide(amounts) {
-  const dated = SUMIFS(amounts, accounts, account, dates, "<>", dates, CONCAT("<=", cutoff));
-  const undated = SUMIFS(amounts, accounts, account, dates, "");
-  return dated + undated;
+function sumColumn(columnName, account, ledger, cutoff) {
+    const amounts = ledger[columnName];
+    const accounts = ledger["Account"];
+    const dates = ledger["Date"];
+
+    const datedTransactionSum = SUMIFS(
+        amounts,
+        accounts, account,
+        dates, "<=" + cutoff
+    );
+
+    const undatedTransactionSum = SUMIFS(
+        amounts,
+        accounts, account,
+        dates, ""
+    );
+
+    return datedTransactionSum + undatedTransactionSum;
 }
 
-return sumSide(ref("CADLedger[DR]")) - sumSide(ref("CADLedger[CR]"));
+return sumColumn("DR", account, ledger, cutoff) - sumColumn("CR", account, ledger, cutoff);
 ```
 
-`ref("...")` names a cell, range, table column or workbook name, and the text is written into the formula as it is. Because `$B7:$F7` stays a relative row reference, the lookup moves to `$B8:$F8` when the formula is filled down. In `LEN(names) > 0`, Excel applies `LEN` and `>` to each cell of the range, which produces the lookup mask.
+`ref("...")` names a cell, range, table or workbook name, and the text is written into the formula as it is. Because `$B18:$D18` stays a relative row reference, the lookup moves to `$B19:$D19` when the formula is filled down. In `LEN(names) > 0`, Excel applies `LEN` and `>` to each cell of the range, which produces the lookup mask.
+
+`sumColumn` takes the ledger table and the name of a column. A `LAMBDA` parameter holds values without column names, so the compiler writes `sumColumn` for the `CADLedger` table that every call passes, and drops that parameter. The column name is only known when `sumColumn` is called, so `ledger[columnName]` looks the column up among the table's headers. `INDEX` returns a range, which `SUMIFS` requires.
 
 `npm run example` compiles it:
 
 ```
 =LET(
-    account, XLOOKUP(TRUE, LEN($B7:$F7) > 0, $B7:$F7),
-    dates, CADLedger[Date],
-    sumSide, LAMBDA(amounts,
-        SUMIFS(
-            amounts,
-            CADLedger[Account],
-            account,
-            dates,
-            "<>",
-            dates,
-            CONCAT("<=", BalanceSheetDate)
-        ) + SUMIFS(amounts, CADLedger[Account], account, dates, "")
+    account, XLOOKUP(TRUE, LEN($B18:$D18) > 0, $B18:$D18),
+    sumColumn, LAMBDA(columnName, account_2, cutoff,
+        LET(
+            amounts, INDEX(CADLedger, 0, XMATCH(columnName, CADLedger[#Headers])),
+            SUMIFS(
+                amounts,
+                CADLedger[Account],
+                account_2,
+                CADLedger[Date],
+                "<=" & cutoff
+            ) + SUMIFS(amounts, CADLedger[Account], account_2, CADLedger[Date], "")
+        )
     ),
-    sumSide(CADLedger[DR]) - sumSide(CADLedger[CR])
+    sumColumn("DR", account, NetIncomeDate) - sumColumn("CR", account, NetIncomeDate)
 )
 ```
 
 Without `--pretty`, the formula is written on one line, ready to paste into a cell:
 
 ```
-=LET(account,XLOOKUP(TRUE,LEN($B7:$F7)>0,$B7:$F7),dates,CADLedger[Date],sumSide,LAMBDA(amounts,SUMIFS(amounts,CADLedger[Account],account,dates,"<>",dates,CONCAT("<=",BalanceSheetDate))+SUMIFS(amounts,CADLedger[Account],account,dates,"")),sumSide(CADLedger[DR])-sumSide(CADLedger[CR]))
+=LET(account,XLOOKUP(TRUE,LEN($B18:$D18)>0,$B18:$D18),sumColumn,LAMBDA(columnName,account_2,cutoff,LET(amounts,INDEX(CADLedger,0,XMATCH(columnName,CADLedger[#Headers])),SUMIFS(amounts,CADLedger[Account],account_2,CADLedger[Date],"<="&cutoff)+SUMIFS(amounts,CADLedger[Account],account_2,CADLedger[Date],""))),sumColumn("DR",account,NetIncomeDate)-sumColumn("CR",account,NetIncomeDate))
 ```
 
-The compiler substituted the references that are cheaper to repeat than to name, and `dated` and `undated`, which are each used once. It kept `account` in a `LET` step so the lookup runs once rather than on every `sumSide` call.
+The compiler substituted the references that are cheaper to repeat than to name, and `datedTransactionSum` and `undatedTransactionSum`, which are each used once. It kept `account` in a `LET` step so the lookup runs once rather than on every `sumColumn` call, and `amounts`, which both `SUMIFS` read.
 
 ### Expected result
 
-Given this ledger, with `BalanceSheetDate` set to 2026-12-31:
+Given this ledger, with `NetIncomeDate` set to 2026-12-31:
 
 | Account | Date       | DR  | CR |
 | ------- | ---------- | --- | -- |
@@ -66,7 +81,7 @@ Given this ledger, with `BalanceSheetDate` set to 2026-12-31:
 | Cash    | 2027-01-05 | 40  |    |
 | Other   | 2026-12-01 | 500 |    |
 
-Row 7 has `B7` empty and `Cash` in `C7`. The formula returns **75**: the debit of 100 on the cutoff date, minus the undated credit of 25. The debit of 40 falls after the cutoff, and the 500 belongs to another account. Changing the credit to 30 recalculates the balance to **70**.
+Row 18 has `B18` empty and `Cash` in `C18`. The formula returns **75**: the debit of 100 on the cutoff date, minus the undated credit of 25. The debit of 40 falls after the cutoff, and the 500 belongs to another account. Changing the credit to 30 recalculates the balance to **70**.
 
 ## More examples
 

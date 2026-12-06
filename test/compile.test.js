@@ -12,19 +12,23 @@ describe('ledger example', () => {
     assert.deepEqual(result, { ok: true, formula: LEDGER_FORMULA, diagnostics: [] });
   });
 
-  it('defines one LAMBDA for sumSide and calls it with the debit and credit columns', () => {
+  it('defines one LAMBDA for sumColumn and calls it with the debit and credit column names', () => {
     assert.equal(LEDGER_FORMULA.match(/LAMBDA\(/g).length, 1);
-    assert.match(LEDGER_FORMULA, /,sumSide,LAMBDA\(amounts,/);
-    assert.ok(LEDGER_FORMULA.endsWith(',sumSide(CADLedger[DR])-sumSide(CADLedger[CR]))'));
+    assert.match(LEDGER_FORMULA, /,sumColumn,LAMBDA\(columnName,/);
+    assert.ok(LEDGER_FORMULA.endsWith(',sumColumn("DR",account,NetIncomeDate)-sumColumn("CR",account,NetIncomeDate))'));
+  });
+
+  it('writes the function for the ledger table and looks up the column it is given', () => {
+    assert.ok(LEDGER_FORMULA.includes('INDEX(CADLedger,0,XMATCH(columnName,CADLedger[#Headers]))'));
   });
 
   it('writes the lookup row as given, so it moves when the formula is filled down', () => {
-    assert.equal(LEDGER_FORMULA.split('$B7:$F7').length - 1, 2);
+    assert.equal(LEDGER_FORMULA.split('$B18:$D18').length - 1, 2);
   });
 
   it('prints the same formula over indented lines in pretty format', () => {
     const pretty = formula(ledgerSource, { format: 'pretty' });
-    assert.ok(pretty.startsWith('=LET(\n    account, XLOOKUP(TRUE, LEN($B7:$F7) > 0, $B7:$F7),\n'));
+    assert.ok(pretty.startsWith('=LET(\n    account, XLOOKUP(TRUE, LEN($B18:$D18) > 0, $B18:$D18),\n'));
     assert.equal(pretty.replace(/\s+/g, ''), LEDGER_FORMULA);
   });
 });

@@ -24,6 +24,8 @@ export function error(source) {
 }
 
 export const LEDGER_FORMULA =
-  '=LET(account,XLOOKUP(TRUE,LEN($B7:$F7)>0,$B7:$F7),dates,CADLedger[Date],sumSide,LAMBDA(amounts,' +
-  'SUMIFS(amounts,CADLedger[Account],account,dates,"<>",dates,CONCAT("<=",BalanceSheetDate))' +
-  '+SUMIFS(amounts,CADLedger[Account],account,dates,"")),sumSide(CADLedger[DR])-sumSide(CADLedger[CR]))';
+  '=LET(account,XLOOKUP(TRUE,LEN($B18:$D18)>0,$B18:$D18),sumColumn,LAMBDA(columnName,account_2,cutoff,' +
+  'LET(amounts,INDEX(CADLedger,0,XMATCH(columnName,CADLedger[#Headers])),' +
+  'SUMIFS(amounts,CADLedger[Account],account_2,CADLedger[Date],"<="&cutoff)' +
+  '+SUMIFS(amounts,CADLedger[Account],account_2,CADLedger[Date],""))),' +
+  'sumColumn("DR",account,NetIncomeDate)-sumColumn("CR",account,NetIncomeDate))';
