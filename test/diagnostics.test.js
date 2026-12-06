@@ -39,6 +39,11 @@ describe('unknown identifiers', () => {
     assert.equal(at(found), '1:11');
   });
 
+  it('point TRUE and FALSE written as names to the boolean literals', () => {
+    assert.equal(error('function f(x, on = TRUE) { return on ? x : 0; } return f(1);').hint, 'For the boolean value, write `true`.');
+    assert.equal(error('return FALSE;').hint, 'For the boolean value, write `false`.');
+  });
+
   it('report unknown functions with a way to call workbook LAMBDAs', () => {
     const found = error('return SUMIFZ(ref("A1"));');
     assert.equal(found.code, 'unknown-function');
@@ -121,7 +126,8 @@ describe('unsupported syntax', () => {
     ['return [1, SUM(2)];', '1:12', /only hold numbers, text/, /HSTACK or VSTACK/],
     ['return [[1, 2], [3]];', '1:8', /same length/],
     ['async function f() { return 1; } return f();', '1:1', /Async/],
-    ['function f(a = 1) { return a; } return f(1);', '1:12', /Default parameter/],
+    ['function f({ a } = 1) { return a; } return f(1);', '1:12', /Destructuring parameters/],
+    ['function f(a = 1, b) { return a + b; } return f(1, 2);', '1:19', /`b` has no default value, so it cannot follow `a`/, /before the parameters with defaults/],
     ['function f(...a) { return 1; } return f(1);', '1:12', /Rest parameters/],
     ['const { a } = ref("A1"); return a;', '1:7', /Destructuring/],
     ['class A {} return 1;', '1:1', /Classes/],
@@ -352,6 +358,14 @@ describe('functions', () => {
     assert.equal(found.code, 'argument-count');
     assert.equal(found.message, '`f` takes 1 argument, but this call passes 2.');
     assert.equal(at(found), '1:36');
+  });
+
+  it('let a call leave out the arguments of parameters with defaults, and no others', () => {
+    const tooMany = error('function f(a, b = 1) { return a + b; } return f(1, 2, 3);');
+    assert.equal(tooMany.code, 'argument-count');
+    assert.equal(tooMany.message, '`f` takes 1 to 2 arguments, but this call passes 3.');
+    assert.equal(error('function f(a, b = 1) { return a + b; } return f();').message, '`f` takes 1 to 2 arguments, but this call passes 0.');
+    assert.equal(error('return ((a, b = 1) => a + b)();').message, 'This function takes 1 to 2 arguments, but this call passes 0.');
   });
 
   it('report recursion, which LET cannot bind', () => {

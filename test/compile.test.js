@@ -409,6 +409,40 @@ describe('functions', () => {
   });
 });
 
+describe('default parameters', () => {
+  it('are optional LAMBDA parameters, and ISOMITTED applies the default', () => {
+    assert.equal(
+      formula('function grow(x, by = 0.05) { return x * (1 + by); } return grow(100) + grow(100, 0.1);'),
+      '=LET(grow,LAMBDA(x,[by],x*(1+IF(ISOMITTED(by),0.05,by))),grow(100)+grow(100,0.1))',
+    );
+  });
+
+  it('keep the defaulted value as a LET step when the body reads it more than once', () => {
+    assert.equal(
+      formula('function f(x, by = 0.05) { return x * by + by; } return f(100);'),
+      '=LET(f,LAMBDA(x,[by],LET(by_2,IF(ISOMITTED(by),0.05,by),x*by_2+by_2)),f(100))',
+    );
+  });
+
+  it('may read the parameters before them', () => {
+    assert.equal(formula('const f = (a, b = a * 2) => a + b; return f(1) + f(1, 5);'), '=LET(f,LAMBDA(a,[b],a+IF(ISOMITTED(b),a*2,b)),f(1)+f(1,5))');
+  });
+
+  it('say nothing about the argument a call passes, so its truthiness is tested as JavaScript would', () => {
+    assert.equal(
+      formula('function f(x, flag = true) { return flag ? x : -x; } return f(ref("A1"));'),
+      '=LET(f,LAMBDA(x,[flag],LET(flag_2,IF(ISOMITTED(flag),TRUE,flag),IF((flag_2<>"")*(flag_2<>0)*(flag_2<>FALSE),x,-x))),f(A1))',
+    );
+  });
+
+  it('may follow a table parameter in a function written for its table', () => {
+    assert.equal(
+      formula('function total(t, side = 1) { return SUM(t.DR) * side; } return total(ref("CADLedger")) + total(ref("CADLedger"), -1);'),
+      '=LET(total,LAMBDA([side],SUM(CADLedger[DR])*IF(ISOMITTED(side),1,side)),total()+total(-1))',
+    );
+  });
+});
+
 describe('generated names', () => {
   it('avoid names that read as cell addresses', () => {
     assert.equal(formula('const a1 = SUM(ref("B1:B2")); return a1 * a1;'), '=LET(a1_,SUM(B1:B2),a1_*a1_)');

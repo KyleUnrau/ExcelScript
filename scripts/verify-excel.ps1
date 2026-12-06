@@ -189,6 +189,18 @@ return sumColumn("DR", account, ledger, cutoff) - sumColumn("CR", account, ledge
     Test-Equal 'filled down, the defined LAMBDA gives the balance of the account in row 19' $sheet.Range('E19').Value2 500.0
     $sheet.Range('E18:E19').ClearContents() | Out-Null
 
+    # A default parameter is an optional parameter of the defined LAMBDA, so a
+    # cell may call it with or without that argument.
+    $optional = Get-DefinitionsFromSource 'function withTax(amount, taxRate = 0.25) { return amount * (1 + taxRate); }'
+    $workbook.Names.Add($optional[0].name, $optional[0].formula) | Out-Null
+    Write-Host "Defined withTax: $($optional[0].formula)"
+    $sheet.Range('E18').Formula2 = '=withTax(100)'
+    $sheet.Range('E19').Formula2 = '=withTax(100,0.5)'
+    $excel.Calculate()
+    Test-Equal 'a defined LAMBDA called without its optional argument uses the default, 125' $sheet.Range('E18').Value2 125.0
+    Test-Equal 'a defined LAMBDA called with its optional argument uses it, 150' $sheet.Range('E19').Value2 150.0
+    $sheet.Range('E18:E19').ClearContents() | Out-Null
+
     $sheet.Range('B1').Formula2 = $division
     $sheet.Range('A1').Value2 = 0
     $excel.Calculate()
@@ -244,7 +256,10 @@ return sumColumn("DR", account, ledger, cutoff) - sumColumn("CR", account, ledge
         'const s = "abc"; return s ? 1 : 2;',
         'const e = ""; return e || "default";',
         'return null === null;',
-        'return !"" && !0;'
+        'return !"" && !0;',
+        'function f(x, by = 2) { return x * by + by; } return f(3) + f(3, 10);',
+        'const f = (a, b = a * 2) => a + b; return f(1) * 10 + f(1, 5);',
+        'function f(x, on = true) { return on ? x : -x; } return f(4) + f(4, false) * 10 + f(4, 0) * 100;'
     )
     foreach ($program in $programs) {
         $expected = $program | & node -e $evaluate

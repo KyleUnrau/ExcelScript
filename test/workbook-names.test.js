@@ -83,6 +83,11 @@ describe('a script without a return', () => {
     assert.equal(found.factorial, '=LAMBDA(n_,IF(n_<=1,1,n_*factorial(n_-1)))');
   });
 
+  it('writes a parameter with a default as an optional LAMBDA parameter', () => {
+    const found = definitions('function withTax(amount, tax = 0.05) { return amount * (1 + tax); }');
+    assert.equal(found.withTax, '=LAMBDA(amount,[tax],amount*(1+IF(ISOMITTED(tax),0.05,tax)))');
+  });
+
   it('checks the number of arguments passed to a definition', () => {
     const found = error('function twice(x) { return x * 2; }\nconst four = twice(2, 3);');
     assert.equal(found.code, 'argument-count');
@@ -145,6 +150,7 @@ const FILES = {
   'rates.js': 'const TaxOn = (amount) => amount * 0.05;\nconst Rates = 2;\nconst ledgerTable = ref("CADLedger");\nconst total = 100;',
   'broken.js': 'const good = 1;\nconst bad = foo + bar;',
   'cell.js': 'return 1;',
+  'tax.js': 'function withTax(amount, tax = 0.05) { return amount * (1 + tax); }',
   'odd.js': 'import { evenCheck } from ./even.js;\nfunction oddCheck(n) { return n === 0 ? false : evenCheck(n - 1); }',
   'even.js': 'import { oddCheck } from ./odd.js;\nfunction evenCheck(n) { return n === 0 ? true : oddCheck(n - 1); }',
 };
@@ -195,6 +201,13 @@ describe('import from a file', () => {
     const found = importError('import sumColumn from workbook/sumColumn.js;\nreturn sumColumn("DR", ref("A1"));');
     assert.equal(found.code, 'argument-count');
     assert.equal(found.message, '`sumColumn` takes 4 arguments, but this call passes 2.');
+  });
+
+  it('lets a call to an imported function leave out arguments that have defaults', () => {
+    assert.equal(importedFormula('import withTax from tax.js;\nreturn withTax(100) + withTax(100, 0.1);'), '=withTax(100)+withTax(100,0.1)');
+    const found = importError('import withTax from tax.js;\nreturn withTax();');
+    assert.equal(found.code, 'argument-count');
+    assert.equal(found.message, '`withTax` takes 1 to 2 arguments, but this call passes 0.');
   });
 
   it('keeps LET and LAMBDA names from hiding an imported name', () => {

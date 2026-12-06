@@ -14,6 +14,7 @@
 //   binary  { op, left, right }       Excel operator: = <> < <= > >= & + - * / ^
 //   neg     { operand }               unary minus
 //   lambda  { params, body, name }    LAMBDA; params are bindings, body is a block
+//                                     a param with optional set is written [name]
 //   block   { bindings, result }      LET when bindings is not empty; a function
 //                                     body, or a branch of an if statement
 //   error   {}                        placeholder after a reported error
