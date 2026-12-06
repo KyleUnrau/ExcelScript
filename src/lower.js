@@ -35,11 +35,19 @@ const BINARY_HINTS = {
   '>>>': 'Use BITRSHIFT(a, n).',
 };
 
-const LOGICAL_HINTS = {
-  '&&': 'Use AND(a, b) for single values, or (a) * (b) to combine array masks element by element.',
-  '||': 'Use OR(a, b) for single values, or (a) + (b) > 0 to combine array masks element by element.',
-  '??': 'Use IF(ISBLANK(x), fallback, x), or IFERROR(x, fallback) for errors.',
-};
+const COMPARISONS = new Set(['===', '==', '!==', '!=', '<', '<=', '>', '>=']);
+const ARITHMETIC = new Set(['-', '*', '/', '**']);
+
+// Excel functions whose result is always a boolean, or always a number, so it
+// can be an IF condition as it is. Errors pass through either way.
+const BOOLEAN_FUNCTIONS = new Set([
+  'AND', 'OR', 'NOT', 'XOR', 'TRUE', 'FALSE', 'EXACT', 'REGEXTEST', 'ISBLANK', 'ISERR', 'ISERROR', 'ISEVEN',
+  'ISODD', 'ISFORMULA', 'ISLOGICAL', 'ISNA', 'ISNONTEXT', 'ISNUMBER', 'ISOMITTED', 'ISREF', 'ISTEXT',
+]);
+const NUMBER_FUNCTIONS = new Set([
+  'SUM', 'SUMIF', 'SUMIFS', 'SUMPRODUCT', 'COUNT', 'COUNTA', 'COUNTBLANK', 'COUNTIF', 'COUNTIFS', 'ROWS',
+  'COLUMNS', 'LEN', 'ABS', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'INT', 'MOD', 'MIN', 'MAX', 'AVERAGE',
+]);
 
 const LOOP_HINT = 'Use Excel array functions such as MAP, REDUCE, SCAN, or SEQUENCE.';
 
@@ -253,7 +261,7 @@ class Lowerer {
 
     for (const segment of segments) {
       if (!segment.guard) continue;
-      segment.test = this.lowerExpression(segment.guard.test, scope);
+      segment.test = this.lowerCondition(segment.guard.test, scope);
       segment.consequent = this.lowerBranch(segment.guard.consequent, scope);
     }
 
@@ -264,7 +272,7 @@ class Lowerer {
       result = {
         kind: 'call',
         name: 'IF',
-        args: [this.lowerExpression(terminal.test, scope), this.lowerBranch(terminal.consequent, scope), this.lowerBranch(terminal.alternate, scope)],
+        args: [this.lowerCondition(terminal.test, scope), this.lowerBranch(terminal.consequent, scope), this.lowerBranch(terminal.alternate, scope)],
         loc: terminal.loc,
       };
     } else if (!terminal.argument) {
@@ -561,14 +569,14 @@ class Lowerer {
       case 'BinaryExpression':
         return this.lowerBinary(node, scope);
       case 'LogicalExpression':
-        return this.unsupported(node, `The ${node.operator} operator is not supported.`, LOGICAL_HINTS[node.operator]);
+        return this.lowerLogical(node, scope);
       case 'UnaryExpression':
         return this.lowerUnary(node, scope);
       case 'ConditionalExpression':
         return {
           kind: 'call',
           name: 'IF',
-          args: [node.test, node.consequent, node.alternate].map((part) => this.lowerExpression(part, scope)),
+          args: [this.lowerCondition(node.test, scope), this.lowerExpression(node.consequent, scope), this.lowerExpression(node.alternate, scope)],
           loc: node.loc,
         };
       case 'CallExpression':
@@ -577,7 +585,7 @@ class Lowerer {
       case 'FunctionExpression':
         return this.lowerFunction(node, scope);
       case 'ArrayExpression':
-        return this.lowerArray(node);
+        return this.lowerArray(node, scope);
       case 'MemberExpression':
         if (context.asArgument) {
           const name = dottedName(node);
@@ -643,23 +651,94 @@ class Lowerer {
     return parsed?.ok && parsed.names.length === 1 && parsed.names[0] === text ? text : undefined;
   }
 
-  // In JavaScript, + joins when either operand is text. The compiler can tell
-  // that an operand is text when it is a text literal, a const bound to text,
-  // or another join; those additions compile to Excel's & operator.
-  isTextExpression(node, scope, seen = new Set()) {
-    // A chain such as a + b + c nests to the left; walk it with a loop.
-    while (node.type === 'BinaryExpression') {
-      if (node.operator !== '+') return false;
-      if (this.isTextExpression(node.right, scope, seen)) return true;
-      node = node.left;
+  // What the compiler can tell about the value of an expression without
+  // calculating it: 'text', 'number', 'boolean', 'null', or undefined when it
+  // cannot tell. A const is followed to its initializer.
+  //
+  // In JavaScript, + joins when either operand is text, so a + with a text
+  // operand is a join and its value is text. Otherwise it adds, and Excel's +
+  // gives a number or an error.
+  kindOf(node, scope, seen = new Set()) {
+    switch (node.type) {
+      case 'Literal':
+        if (node.value === null && !node.regex) return 'null';
+        return { string: 'text', number: 'number', boolean: 'boolean' }[typeof node.value];
+      case 'TemplateLiteral':
+        return 'text';
+      case 'Identifier': {
+        const binding = scope.lookup(node.name);
+        if (!binding) return node.name === 'undefined' ? 'null' : undefined;
+        if (binding.kind !== 'const' || !binding.init || seen.has(binding)) return undefined;
+        seen.add(binding);
+        return this.kindOf(binding.init, binding.scope, seen);
+      }
+      case 'BinaryExpression': {
+        // A chain such as a + b + c nests to the left; walk it with a loop.
+        while (node.type === 'BinaryExpression' && node.operator === '+') {
+          if (this.kindOf(node.right, scope, seen) === 'text') return 'text';
+          node = node.left;
+        }
+        if (node.type !== 'BinaryExpression') return this.kindOf(node, scope, seen) === 'text' ? 'text' : 'number';
+        if (COMPARISONS.has(node.operator)) return 'boolean';
+        return ARITHMETIC.has(node.operator) ? 'number' : undefined;
+      }
+      case 'UnaryExpression':
+        return { '!': 'boolean', '-': 'number' }[node.operator];
+      case 'LogicalExpression':
+      case 'ConditionalExpression': {
+        const [a, b] = node.type === 'LogicalExpression' ? [node.left, node.right] : [node.consequent, node.alternate];
+        const kind = this.kindOf(a, scope, seen);
+        return node.operator !== '??' && kind === this.kindOf(b, scope, seen) ? kind : undefined;
+      }
+      case 'CallExpression': {
+        const name = dottedName(node.callee);
+        if (!name || scope.lookup(rootName(node.callee))) return undefined;
+        const fn = lookupExcelFunction(name);
+        if (BOOLEAN_FUNCTIONS.has(fn)) return 'boolean';
+        return NUMBER_FUNCTIONS.has(fn) ? 'number' : undefined;
+      }
+      default:
+        return undefined;
     }
-    if (node.type === 'Literal') return typeof node.value === 'string';
-    if (node.type === 'TemplateLiteral') return true;
-    if (node.type !== 'Identifier') return false;
-    const binding = scope.lookup(node.name);
-    if (binding?.kind !== 'const' || !binding.init || seen.has(binding)) return false;
-    seen.add(binding);
-    return this.isTextExpression(binding.init, binding.scope, seen);
+  }
+
+  // An expression used for its truthiness: the test of if, ?: and !, and the
+  // operands of && and || there. Excel's IF treats numbers and booleans as
+  // JavaScript does, but returns #VALUE! for text, including the "" that null
+  // becomes. A value that may be text is tested as JavaScript would test it.
+  lowerCondition(node, scope) {
+    if (node.type === 'LogicalExpression' && node.operator !== '??') {
+      const left = this.lowerCondition(node.left, scope);
+      const right = this.lowerCondition(node.right, scope);
+      const args = node.operator === '&&' ? [left, right, FALSE_NODE] : [left, TRUE_NODE, right];
+      return { kind: 'call', name: 'IF', args, loc: node.loc };
+    }
+    const value = this.lowerExpression(node, scope);
+    const kind = this.kindOf(node, scope);
+    if (kind === 'boolean' || kind === 'number') return value;
+    return bindValue('test', value, scope, node.loc, truthy);
+  }
+
+  // a && b and a || b return one of their operands, as in JavaScript, and
+  // only calculate b when a does not decide the result. IF does both: with a
+  // single condition it calculates only the branch it picks, and with an
+  // array it picks element by element. a ?? b treats "" as null.
+  lowerLogical(node, scope) {
+    const right = () => this.lowerExpression(node.right, scope);
+    const leftKind = this.kindOf(node.left, scope);
+    if (node.operator !== '??' && leftKind === 'boolean') {
+      const left = this.lowerExpression(node.left, scope);
+      const args = node.operator === '&&' ? [left, right(), FALSE_NODE] : [left, TRUE_NODE, right()];
+      return { kind: 'call', name: 'IF', args, loc: node.loc };
+    }
+    return bindValue('operand', this.lowerExpression(node.left, scope), scope, node.loc, (left) => {
+      const test = node.operator === '??'
+        ? { kind: 'binary', op: '=', left, right: { kind: 'str', value: '' } }
+        : leftKind === 'number' ? left : truthy(left);
+      // a || b keeps a when it is truthy; a && b and a ?? b keep it otherwise.
+      const args = node.operator === '||' ? [test, left, right()] : [test, right(), left];
+      return { kind: 'call', name: 'IF', args, loc: node.loc };
+    });
   }
 
   lowerLiteral(node) {
@@ -683,7 +762,7 @@ class Lowerer {
       case 'boolean':
         return { kind: 'bool', value: node.value, loc: node.loc };
       default:
-        return this.unsupported(node, '`null` has no Excel equivalent.', 'Use "" for empty text, 0, or NA() for a missing value.');
+        return nullNode(node);
     }
   }
 
@@ -709,13 +788,13 @@ class Lowerer {
     if (fn && context.asArgument && fn !== 'LET' && fn !== 'LAMBDA') {
       return { kind: 'builtin', name: fn, loc: node.loc };
     }
+    if (node.name === 'undefined') return nullNode(node);
     if (fn) {
       this.diagnostics.error('function-as-value', `\`${node.name}\` is an Excel function; call it as ${fn}(...).`, node.loc);
     } else if (node.name === 'ref') {
       this.diagnostics.error('invalid-reference', 'ref must be called with reference text, as in ref("A1:B10").', node.loc);
     } else {
       const hint = {
-        undefined: 'Excel has no undefined value. Use "" for empty text or NA() for a missing value.',
         NaN: 'Excel has no NaN value. Use NA() for a missing number.',
         Infinity: 'Excel has no infinite numbers.',
       }[node.name] ?? `Declare it with const, or use ref("${node.name}") for a workbook name.`;
@@ -734,27 +813,46 @@ class Lowerer {
       innermost = innermost.left;
     }
     let result = this.lowerExpression(innermost, scope);
-    let text = this.isTextExpression(innermost, scope);
+    let leftKind = this.kindOf(innermost, scope);
     for (const current of chain.reverse()) {
       let op = BINARY_OPERATORS[current.operator];
+      const rightKind = this.kindOf(current.right, scope);
       if (!op) {
         result = this.unsupported(current, `The ${current.operator} operator is not supported.`, BINARY_HINTS[current.operator]);
-        text = false;
-        continue;
+      } else if (current.operator === '+' && (leftKind === 'text' || rightKind === 'text')) {
+        op = '&';
+      } else if ((ARITHMETIC.has(current.operator) || current.operator === '+') && (leftKind === 'null' || rightKind === 'null')) {
+        // Only the innermost operand can be null: every later left operand
+        // is the result of an operator.
+        this.reportNullArithmetic(leftKind === 'null' ? innermost : current.right);
+        result = ERROR;
       }
-      if (current.operator === '+' && (text || this.isTextExpression(current.right, scope))) op = '&';
-      text = op === '&';
-      result = { kind: 'binary', op, left: result, right: this.lowerExpression(current.right, scope), loc: current.loc };
+      const right = this.lowerExpression(current.right, scope);
+      if (result !== ERROR) result = { kind: 'binary', op, left: result, right, loc: current.loc };
+      leftKind = !op ? undefined : op === '&' ? 'text' : COMPARISONS.has(current.operator) ? 'boolean' : 'number';
     }
     return result;
+  }
+
+  reportNullArithmetic(node) {
+    this.diagnostics.error(
+      'null-arithmetic',
+      'null has no numeric value in Excel, so this calculation would be #VALUE!.',
+      node.loc,
+      'Use 0 in place of null, or test for it first, as in x === null ? 0 : x.',
+    );
   }
 
   lowerUnary(node, scope) {
     switch (node.operator) {
       case '-':
+        if (this.kindOf(node.argument, scope) === 'null') {
+          this.reportNullArithmetic(node.argument);
+          return ERROR;
+        }
         return { kind: 'neg', operand: this.lowerExpression(node.argument, scope), loc: node.loc };
       case '!':
-        return { kind: 'call', name: 'NOT', args: [this.lowerExpression(node.argument, scope)], loc: node.loc };
+        return { kind: 'call', name: 'NOT', args: [this.lowerCondition(node.argument, scope)], loc: node.loc };
       case '+':
         return this.unsupported(node, 'Unary + is not supported.', 'Use VALUE(x) to convert text to a number, or N(x).');
       default:
@@ -867,10 +965,10 @@ class Lowerer {
     return { kind: 'ref', text, loc: node.loc };
   }
 
-  lowerArray(node) {
+  lowerArray(node, scope) {
     const nested = node.elements.length > 0 && node.elements.every((element) => element?.type === 'ArrayExpression');
     const rows = nested ? node.elements.map((row) => row.elements) : [node.elements];
-    const lowered = rows.map((row) => row.map((element) => this.lowerArrayElement(element, node)));
+    const lowered = rows.map((row) => row.map((element) => this.lowerArrayElement(element, node, scope)));
     if (lowered.some((row) => row.length === 0)) {
       return this.unsupported(node, 'Empty arrays are not supported.');
     }
@@ -880,17 +978,16 @@ class Lowerer {
     return { kind: 'array', rows: lowered, loc: node.loc };
   }
 
-  lowerArrayElement(element, array) {
-    if (element?.type === 'Literal' && ['number', 'string', 'boolean'].includes(typeof element.value) && !element.regex) {
-      return this.lowerLiteral(element);
-    }
+  lowerArrayElement(element, array, scope) {
+    if (element?.type === 'Literal' && !element.regex && element.bigint === undefined) return this.lowerLiteral(element);
+    if (element?.type === 'Identifier' && element.name === 'undefined' && !scope.lookup('undefined')) return nullNode(element);
     if (element?.type === 'TemplateLiteral' && element.expressions.length === 0) return this.lowerText(element.quasis[0].value.cooked, element);
     if (element?.type === 'UnaryExpression' && element.operator === '-' && element.argument.type === 'Literal' && typeof element.argument.value === 'number') {
       return { kind: 'neg', operand: this.lowerLiteral(element.argument), loc: element.loc };
     }
     return this.unsupported(
       element ?? array,
-      'An array literal can only hold numbers, text, and true or false.',
+      'An array literal can only hold numbers, text, true or false, and null.',
       'Use HSTACK or VSTACK to build an array from calculated values.',
     );
   }
@@ -911,6 +1008,36 @@ function patternIdentifiers(pattern) {
     default:
       return [];
   }
+}
+
+const TRUE_NODE = { kind: 'bool', value: true };
+const FALSE_NODE = { kind: 'bool', value: false };
+
+// null and undefined are empty text, which a cell shows as blank and which
+// compares equal to an empty cell.
+function nullNode(node) {
+  return { kind: 'str', value: '', loc: node.loc };
+}
+
+// JavaScript's truthiness, element by element: false for FALSE, 0, "" and an
+// empty cell, and true for anything else. The value is read three times, so
+// it should be a name or a reference.
+function truthy(value) {
+  const differs = (other) => ({ kind: 'binary', op: '<>', left: value, right: other });
+  return {
+    kind: 'binary',
+    op: '*',
+    left: { kind: 'binary', op: '*', left: differs({ kind: 'str', value: '' }), right: differs({ kind: 'num', value: 0 }) },
+    right: differs(FALSE_NODE),
+  };
+}
+
+// Binds a calculated value to a name in a LET of its own, so that build can
+// read it more than once. The optimizer writes a reference or a constant in
+// place when that is shorter.
+function bindValue(name, value, scope, loc, build) {
+  const binding = { name, kind: 'const', owner: scope.owner, order: 0, value, arity: null, refs: 0, loc, excelName: null };
+  return { kind: 'block', bindings: [binding], result: build({ kind: 'local', binding, loc }), loc };
 }
 
 function newSegment(first) {

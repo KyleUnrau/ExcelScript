@@ -28,8 +28,8 @@ describe('unknown identifiers', () => {
   });
 
   it('explain JavaScript values Excel does not have', () => {
-    assert.match(error('return undefined;').hint, /no undefined value/);
     assert.match(error('return NaN;').hint, /NA\(\)/);
+    assert.match(error('return Infinity;').hint, /infinite/);
   });
 
   it('suggest calling an Excel function that is used as a value', () => {
@@ -98,14 +98,11 @@ describe('unsupported syntax', () => {
     ['const x = 1; x = 2; return x;', '1:14', /Assignment/],
     ['const x = 1; x++; return x;', '1:14', /`\+\+` and `--`/],
     ['SUM(1); return 1;', '1:1', /expression statement has no effect/],
-    ['return 1 && 2;', '1:8', /&&/, /AND\(a, b\)/],
-    ['return 1 || 2;', '1:8', /\|\|/, /OR\(a, b\)/],
     ['return 7 % 2;', '1:8', /%/, /MOD\(a, b\)/],
     ['return 6 & 3;', '1:8', /&/, /CONCAT/],
     ['return +ref("A1");', '1:8', /Unary \+/, /VALUE/],
     ['return typeof 1;', '1:8', /typeof/],
     ['return { a: 1 };', '1:8', /Object literals/],
-    ['return null;', '1:8', /null/],
     ['return /a+/;', '1:8', /Regular expression/, /REGEXTEST/],
     ['return 10n;', '1:8', /BigInt/],
     ['return `a${1}`;', '1:8', /placeholders/, /CONCAT/],
@@ -208,6 +205,23 @@ describe('if statements', () => {
   });
 });
 
+describe('null', () => {
+  const cases = [
+    ['return null + 1;', '1:8'],
+    ['return 2 * undefined;', '1:12'],
+    ['return -null;', '1:9'],
+    ['const n = null;\nreturn ref("A1") - n;', '2:20'],
+  ];
+  for (const [source, location] of cases) {
+    it(`reports arithmetic with null: ${source}`, () => {
+      const found = error(source);
+      assert.equal(found.code, 'null-arithmetic');
+      assert.equal(at(found), location);
+      assert.match(found.hint, /Use 0 in place of null/);
+    });
+  }
+});
+
 describe('table columns', () => {
   it('explain a column named by a variable', () => {
     const found = error('const ledger = ref("CADLedger");\nreturn SUM(ledger[DR]);');
@@ -229,7 +243,7 @@ describe('table columns', () => {
 
 describe('errors inside unsupported statements', () => {
   it('are reported along with the statement', () => {
-    const found = errors('const a = ref("A1");\nwhile (a < limit) { const b = a || 2; }\nreturn a;');
+    const found = errors('const a = ref("A1");\nwhile (a < limit) { const b = a % 2; }\nreturn a;');
     assert.deepEqual(found.map((item) => `${item.code} ${at(item)}`), [
       'unsupported-syntax 2:1',
       'unknown-identifier 2:12',
@@ -270,15 +284,28 @@ describe('a first draft with several problems', () => {
     '}',
   ].join('\n');
 
-  it('reports the parameter columns, the || and the missing return, and nothing else', () => {
+  it('reports the parameter columns and the missing return, and nothing else', () => {
     const found = compile(source).diagnostics;
     assert.deepEqual(found.map((item) => `${item.severity} ${item.code} ${at(item)}`), [
       'error unsupported-syntax 5:17',
       'error unsupported-syntax 5:29',
       'error unsupported-syntax 5:58',
-      'error unsupported-syntax 7:5',
       'error missing-return 7:5',
     ]);
+  });
+
+  it('compiles once the columns are read outside the function and null is returned last', () => {
+    const fixed = source
+      .replace('function delta(dateCriteria, ledger) {', 'function delta(dateCriteria) {')
+      .replace('ledger[DR]', 'ledger.DR')
+      .replaceAll(', ledger);', ');')
+      .concat('\nreturn null;');
+    assert.equal(
+      formula(fixed),
+      '=LET(delta_,LAMBDA(dateCriteria,SUMIFS(CADLedger[DR],CADLedger[Account],Z$4,CADLedger[Date],dateCriteria)),' +
+        'IF(IF(COUNTIFS(CADLedger[Date],[@Date])>0,TRUE,BalanceSheetDate>[@Date]),' +
+        'IF(Mode="Balances",delta_("<="&[@Date]),delta_([@Date])),""))',
+    );
   });
 });
 

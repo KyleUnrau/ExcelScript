@@ -192,7 +192,18 @@ try {
         'return "a" + 1 + 2;',
         'return 1 + 2 + "a";',
         'return "x" + (1 + 2) + "y";',
-        'const p = "<="; const c = p + 5; return c + "!";'
+        'const p = "<="; const c = p + 5; return c + "!";',
+        'return 0 || 5;',
+        'return 3 && 4;',
+        'return 0 && 4;',
+        'return (2 > 1) || (1 / 0 > 1);',
+        'const d = 0; return d !== 0 && 10 / d > 1;',
+        'return null ?? 7;',
+        'const x = 5; return x ?? "none";',
+        'const s = "abc"; return s ? 1 : 2;',
+        'const e = ""; return e || "default";',
+        'return null === null;',
+        'return !"" && !0;'
     )
     foreach ($program in $programs) {
         $expected = $program | & node -e $evaluate
@@ -203,6 +214,32 @@ try {
         $actual = if ($value -is [bool]) { "$value".ToLowerInvariant() } else { "$value" }
         $probe.ClearContents() | Out-Null
         Test-Equal "matches JavaScript: $program -> $formula" $actual $expected
+    }
+
+    # A program that returns null leaves the cell blank.
+    $sheet.Range('B4').Formula2 = Get-FormulaFromSource 'if (2 < 1) return 1; return null;'
+    $excel.Calculate()
+    Test-Equal 'return null shows a blank cell' $sheet.Range('B4').Text ''
+
+    # Logical operators work element by element, with JavaScript's truthiness:
+    # P1:P8 hold TRUE, FALSE, 0, 5, "abc", two empty cells, and "".
+    $values = @('=TRUE', '=FALSE', '0', '5', 'abc', $null, $null, '=""')
+    for ($r = 0; $r -lt $values.Count; $r++) {
+        if ($null -ne $values[$r]) { $sheet.Range("P$($r + 1)").Formula = $values[$r] }
+    }
+    $elementwise = [ordered]@{
+        'return ref("P1:P8") || "d";' = 'TRUE|d|d|5|abc|d|d|d'
+        'return ref("P1:P8") && "x";' = 'x|FALSE|0|x|x|0|0|'
+        'return ref("P1:P8") ?? "d";' = 'TRUE|FALSE|0|5|abc|d|d|d'
+        'return MAP(ref("P1:P8"), (v) => !v);' = 'FALSE|TRUE|TRUE|FALSE|FALSE|TRUE|TRUE|TRUE'
+    }
+    foreach ($program in $elementwise.Keys) {
+        $formula = Get-FormulaFromSource $program
+        $sheet.Range('R1').Formula2 = $formula
+        $excel.Calculate()
+        $spilled = @(1..8 | ForEach-Object { $sheet.Range("R$_").Text }) -join '|'
+        $sheet.Range('R1').ClearContents() | Out-Null
+        Test-Equal "element by element: $program -> $formula" $spilled $elementwise[$program]
     }
 
     # 65 functions on one path: the outermost plus 64 nested levels.

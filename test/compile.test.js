@@ -155,6 +155,50 @@ describe('if statements', () => {
   });
 });
 
+describe('logical operators', () => {
+  const cases = [
+    // Comparisons are booleans, so they go straight into IF.
+    ['return ref("A1") > 0 || ref("B1") > 0;', '=IF(A1>0,TRUE,B1>0)'],
+    ['return ref("A1") > 0 && ref("B1") > 0;', '=IF(A1>0,B1>0,FALSE)'],
+    ['const d = ref("A1"); return d !== 0 && 10 / d > 1;', '=IF(A1<>0,10/A1>1,FALSE)'],
+    // Other values return an operand, tested with JavaScript's truthiness.
+    ['return ref("A1") || "default";', '=IF((A1<>"")*(A1<>0)*(A1<>FALSE),A1,"default")'],
+    ['return ref("A1") && ref("B1");', '=IF((A1<>"")*(A1<>0)*(A1<>FALSE),B1,A1)'],
+    ['return SUM(ref("A1:A3")) || "none";', '=LET(operand,SUM(A1:A3),IF(operand,operand,"none"))'],
+    ['return ref("A1") ?? "none";', '=IF(A1="","none",A1)'],
+    ['return ref("A1:A3") * 2 ?? 0;', '=LET(operand,A1:A3*2,IF(operand="",0,operand))'],
+    ['return MAP(ref("A1:A3"), (v) => v || "-");', '=MAP(A1:A3,LAMBDA(v,IF((v<>"")*(v<>0)*(v<>FALSE),v,"-")))'],
+    // Conditions.
+    ['if (ref("A1")) return 1; return 2;', '=IF((A1<>"")*(A1<>0)*(A1<>FALSE),1,2)'],
+    ['return COUNT(ref("A1:A3")) ? 1 : 2;', '=IF(COUNT(A1:A3),1,2)'],
+    ['const ok = ref("A1") > 0; return ok ? 1 : 2;', '=IF(A1>0,1,2)'],
+    ['if (ref("A1") > 0 || ref("B1")) return 1; return 2;', '=IF(IF(A1>0,TRUE,(B1<>"")*(B1<>0)*(B1<>FALSE)),1,2)'],
+    ['return !(ref("A1") > 0);', '=NOT(A1>0)'],
+    ['return !ref("A1");', '=NOT((A1<>"")*(A1<>0)*(A1<>FALSE))'],
+    ['return CONCAT(ref("A1"), "x") ? 1 : 2;', '=IF(LET(test,CONCAT(A1,"x"),(test<>"")*(test<>0)*(test<>FALSE)),1,2)'],
+  ];
+  for (const [source, expected] of cases) {
+    it(`${source} -> ${expected}`, () => assert.equal(formula(source), expected));
+  }
+});
+
+describe('null and undefined', () => {
+  const cases = [
+    ['return null;', '=""'],
+    ['return undefined;', '=""'],
+    ['if (ref("A1") > 0) return 1; return null;', '=IF(A1>0,1,"")'],
+    ['return [1, null, undefined];', '={1,"",""}'],
+    ['return ref("A1") === null;', '=A1=""'],
+    ['return ref("A1") != undefined;', '=A1<>""'],
+    ['return SUMIFS(ref("C1:C9"), ref("B1:B9"), null);', '=SUMIFS(C1:C9,B1:B9,"")'],
+    ['return "a" + null;', '="a"&""'],
+    ['const undefined = 5; return undefined;', '=5'],
+  ];
+  for (const [source, expected] of cases) {
+    it(`${source} -> ${expected}`, () => assert.equal(formula(source), expected));
+  }
+});
+
 describe('text joins', () => {
   const cases = [
     ['return "<=" + ref("A1");', '="<="&A1'],
