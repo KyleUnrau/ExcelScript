@@ -26,7 +26,7 @@ export function emitCompact(node) {
       return `LET(${[...parts, emitCompact(result)].join(',')})`;
     }
     case 'lambda':
-      return `LAMBDA(${[...node.params.map((param) => param.excelName), emitCompact(node.body)].join(',')})`;
+      return `LAMBDA(${[...node.params.map(paramName), emitCompact(node.body)].join(',')})`;
     case 'call':
       return `${node.name}(${node.args.map(emitCompact).join(',')})`;
     case 'apply':
@@ -51,7 +51,7 @@ function emitPretty(node, depth) {
       return `LET(\n${lines.join('\n')}\n${INDENT.repeat(depth)})`;
     }
     case 'lambda': {
-      const params = node.params.map((param) => param.excelName);
+      const params = node.params.map(paramName);
       const body = emitPretty(node.body, depth + 1);
       const inline = `LAMBDA(${[...params, body].join(', ')})`;
       if (!body.includes('\n') && fits(inline, depth)) return inline;
@@ -76,6 +76,11 @@ function emitPrettyCall(head, args, depth) {
   if (!parts.some((part) => part.includes('\n')) && fits(inline, depth)) return inline;
   const pad = INDENT.repeat(depth + 1);
   return `${head}(\n${parts.map((part) => `${pad}${part}`).join(',\n')}\n${INDENT.repeat(depth)})`;
+}
+
+// An optional parameter, one with a default in the source, is written in brackets.
+function paramName(param) {
+  return param.optional ? `[${param.excelName}]` : param.excelName;
 }
 
 function fits(text, depth) {

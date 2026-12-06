@@ -56,6 +56,12 @@ describe('docs/language.md', () => {
     assert.deepEqual(compile(example[1]).definitions, [{ name: example[2], formula: example[3] }]);
   });
 
+  it('shows the formula the compiler writes for a function with a default parameter', () => {
+    const docs = read('../docs/language.md');
+    const example = docs.match(/### Default parameters[\s\S]*?```js\n([\s\S]*?)\/\/ (\w+): (=.*)\n```/);
+    assert.deepEqual(compile(example[1]).definitions, [{ name: example[2], formula: example[3] }]);
+  });
+
   it('shows the formula the compiler writes for the if statement example', () => {
     const docs = read('../docs/language.md');
     const example = docs.match(/### `if` statements[\s\S]*?```js\n([\s\S]*?)\/\/ (=.*)\n```/);

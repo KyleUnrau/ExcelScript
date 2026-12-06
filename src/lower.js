@@ -154,19 +154,20 @@ export function definesNames(statements) {
 
 /**
  * The names a script that defines names declares at the top level, read
- * from its syntax: { name, arity, table }. arity is the number of parameters
- * of a function, or null for another value; table is the table a const bound
- * to ref("Table") names.
+ * from its syntax: { name, arity, minArity, table }. arity is the number of
+ * parameters of a function, or null for another value, and minArity the
+ * number without defaults; table is the table a const bound to ref("Table")
+ * names.
  */
 export function declaredNames(statements) {
   const names = [];
   for (const statement of statements) {
     if (statement.type === 'FunctionDeclaration') {
-      names.push({ name: statement.id.name, arity: statement.params.length, table: undefined });
+      names.push({ name: statement.id.name, ...parameterCounts(statement), table: undefined });
     } else if (statement.type === 'VariableDeclaration' && statement.kind === 'const') {
       for (const { id, init } of statement.declarations) {
         if (id.type !== 'Identifier') continue;
-        names.push({ name: id.name, arity: isFunctionNode(init) ? init.params.length : null, table: referencedTable(init) });
+        names.push({ name: id.name, ...parameterCounts(isFunctionNode(init) ? init : undefined), table: referencedTable(init) });
       }
     }
   }
@@ -203,11 +204,12 @@ class Lowerer {
   // would, and the formula keeps it free so no LET name hides it. The file
   // that defines it gives the number of parameters of a function, and the
   // table a const is bound to, so its columns can be read.
-  declareImport(scope, { name, local, loc, arity = null, table }) {
+  declareImport(scope, { name, local, loc, arity = null, minArity = arity, table }) {
     const binding = this.declare(scope, { name: local, loc }, 'workbook', 0);
     if (!binding) return undefined;
     binding.workbookName = name;
     binding.arity = arity;
+    binding.minArity = minArity;
     binding.importedTable = table;
     this.referenceNames.add(name.toUpperCase());
     return binding;
@@ -358,7 +360,7 @@ class Lowerer {
             binding.segment = segments.length - 1;
             if (statement.kind === 'const') binding.init = declarator.init;
             if (isFunctionNode(declarator.init)) {
-              binding.arity = declarator.init.params.length;
+              Object.assign(binding, parameterCounts(declarator.init));
               binding.fnNode = declarator.init;
             }
             binding.siblings = bindings;
@@ -370,7 +372,7 @@ class Lowerer {
           const binding = this.declare(scope, statement.id, 'function', bindings.length);
           if (!binding) break;
           binding.segment = 0;
-          binding.arity = statement.params.length;
+          Object.assign(binding, parameterCounts(statement));
           binding.fnNode = statement;
           binding.siblings = bindings;
           bindings.push(binding);
@@ -716,15 +718,27 @@ class Lowerer {
 
     const lambda = { kind: 'lambda', params: [], body: null, name, loc: node.loc };
     const inner = new Scope(scope, lambda);
+    const defaults = [];
+    let firstDefault;
     for (const param of node.params) {
+      if (param.type === 'AssignmentPattern' && param.left.type === 'Identifier') {
+        firstDefault ??= param.left;
+        const binding = this.lowerDefaultParameter(param, inner, lambda);
+        if (binding) defaults.push(binding);
+        continue;
+      }
       if (param.type !== 'Identifier') {
-        const message = {
-          AssignmentPattern: 'Default parameter values are not supported.',
-          RestElement: 'Rest parameters are not supported.',
-        }[param.type] ?? 'Destructuring parameters are not supported.';
+        const message = param.type === 'RestElement' ? 'Rest parameters are not supported.' : 'Destructuring parameters are not supported.';
         this.unsupported(param, message);
         for (const id of patternIdentifiers(param)) this.declare(inner, id, 'param', lambda.params.length);
         continue;
+      }
+      if (firstDefault) {
+        this.unsupported(
+          param,
+          `\`${param.name}\` has no default value, so it cannot follow \`${firstDefault.name}\`, which has one.`,
+          `A call can only leave out its last arguments. Move \`${param.name}\` before the parameters with defaults, or give it a default too.`,
+        );
       }
       const binding = this.declare(inner, param, 'param', lambda.params.length);
       const table = tables?.get(node.params.indexOf(param));
@@ -744,7 +758,31 @@ class Lowerer {
     } else {
       lambda.body = this.lowerBody(node.body.body, inner, { kind: 'function', name, node: node.body });
     }
+    // The defaults come first in the body's LET, before anything that reads them.
+    if (defaults.length > 0 && lambda.body.kind === 'block') lambda.body.bindings.unshift(...defaults);
     return lambda;
+  }
+
+  // A parameter with a default value is an optional LAMBDA parameter,
+  // written [name], and the body reads it through a LET step that applies the
+  // default when a call leaves the argument out:
+  //
+  //   LAMBDA(price, [rate], LET(rate_2, IF(ISOMITTED(rate), 0.05, rate), ...))
+  //
+  // The step reads as a parameter, so the compiler assumes nothing about its
+  // value from the default. As in JavaScript, the default may read the
+  // parameters before it but not those after it or the body's declarations.
+  lowerDefaultParameter(param, scope, lambda) {
+    const id = param.left;
+    const fallback = this.lowerExpression(param.right, scope);
+    const binding = this.declare(scope, id, 'param', lambda.params.length);
+    if (!binding) return undefined;
+    const optional = { name: id.name, kind: 'param', owner: lambda, order: lambda.params.length, value: null, arity: null, refs: 0, loc: id.loc, excelName: null, optional: true };
+    lambda.params.push(optional);
+    const argument = () => ({ kind: 'local', binding: optional, loc: id.loc });
+    const omitted = { kind: 'call', name: 'ISOMITTED', args: [argument()], loc: id.loc };
+    binding.value = { kind: 'call', name: 'IF', args: [omitted, fallback, argument()], loc: param.loc };
+    return binding;
   }
 
   lowerExpression(node, scope, context = {}) {
@@ -1036,7 +1074,13 @@ class Lowerer {
     }
     if (node.name === 'undefined') return nullNode(node);
     if (fn) {
-      this.diagnostics.error('function-as-value', `\`${node.name}\` is an Excel function; call it as ${fn}(...).`, node.loc);
+      const literal = { TRUE: 'true', FALSE: 'false' }[fn];
+      this.diagnostics.error(
+        'function-as-value',
+        `\`${node.name}\` is an Excel function; call it as ${fn}(...).`,
+        node.loc,
+        literal && `For the boolean value, write \`${literal}\`.`,
+      );
     } else if (node.name === 'ref') {
       this.diagnostics.error('invalid-reference', 'ref must be called with reference text, as in ref("A1:B10").', node.loc);
     } else {
@@ -1125,7 +1169,7 @@ class Lowerer {
         // finds their columns by header (see lowerParameterColumn).
         binding.refs++;
         const args = this.lowerArguments(node, scope);
-        this.checkArity(binding.name, binding.arity, args.length, node);
+        this.checkArity(binding.name, binding, args.length, node);
         return { kind: 'apply', callee: workbookReference(binding, callee), args, loc: node.loc };
       }
       if (binding) {
@@ -1134,7 +1178,7 @@ class Lowerer {
         if (tables.size > 0) return this.lowerSpecializedCall(binding, tables, node, scope);
         if (binding.fnNode) this.functionUses.push([this.currentFunction, binding]);
         const args = this.lowerArguments(node, scope);
-        this.checkArity(binding.name, binding.arity, args.length, node);
+        this.checkArity(binding.name, binding, args.length, node);
         return { kind: 'apply', callee: { kind: 'local', binding, loc: callee.loc }, args, loc: node.loc };
       }
       if (callee.name === 'ref') return this.lowerReference(node);
@@ -1152,7 +1196,7 @@ class Lowerer {
       target = this.lowerReference(callee);
     } else if (isFunctionNode(callee)) {
       target = this.lowerFunction(callee, scope);
-      this.checkArity('This function', callee.params.length, node.arguments.length, node);
+      this.checkArity('This function', parameterCounts(callee), node.arguments.length, node);
     } else {
       return this.unsupported(callee, 'Only local functions, Excel functions, and ref("Name") can be called.');
     }
@@ -1174,7 +1218,7 @@ class Lowerer {
   }
 
   lowerSpecializedCall(binding, tables, node, scope) {
-    this.checkArity(binding.name, binding.arity, node.arguments.length, node);
+    this.checkArity(binding.name, binding, node.arguments.length, node);
     const copy = this.specialize(binding, tables);
     copy.refs++;
     this.functionUses.push([this.currentFunction, copy]);
@@ -1201,6 +1245,7 @@ class Lowerer {
       ...original,
       value: null,
       arity: original.arity - tables.size,
+      minArity: original.minArity - tables.size,
       refs: 0,
       excelName: null,
       tables,
@@ -1251,12 +1296,15 @@ class Lowerer {
     return found;
   }
 
-  checkArity(name, expected, actual, node) {
-    if (expected === null || expected === actual) return;
+  // counts is { arity, minArity }: a binding, or parameterCounts of a
+  // function. A call may leave out the arguments of parameters with defaults.
+  checkArity(name, { arity, minArity = arity }, actual, node) {
+    if (arity === null || (actual >= minArity && actual <= arity)) return;
     const label = name === 'This function' ? name : `\`${name}\``;
+    const expected = minArity === arity ? `${arity}` : `${minArity} to ${arity}`;
     this.diagnostics.error(
       'argument-count',
-      `${label} takes ${expected} argument${expected === 1 ? '' : 's'}, but this call passes ${actual}.`,
+      `${label} takes ${expected} argument${arity === 1 ? '' : 's'}, but this call passes ${actual}.`,
       node.loc,
       'An Excel LAMBDA returns #VALUE! when it receives the wrong number of arguments.',
     );
@@ -1436,6 +1484,17 @@ function collectLocals(node, members, found = []) {
   if (node.kind === 'local' && members.has(node.binding)) found.push({ binding: node.binding, loc: node.loc });
   for (const child of children(node)) collectLocals(child, members, found);
   return found;
+}
+
+// { arity, minArity } of a function: the number of its parameters, and the
+// number a call must pass, which leaves out those with defaults. Both are null
+// for a value that is not a function. Only trailing parameters may have
+// defaults; a required one after them is reported where it is lowered.
+function parameterCounts(fnNode) {
+  if (!fnNode) return { arity: null, minArity: null };
+  const params = fnNode.params;
+  const firstDefault = params.findIndex((param) => param.type === 'AssignmentPattern');
+  return { arity: params.length, minArity: firstDefault === -1 ? params.length : firstDefault };
 }
 
 function isFunctionNode(node) {

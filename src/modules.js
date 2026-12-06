@@ -22,13 +22,14 @@ export function defaultReadFile(path) {
  * compiles a file and returns its diagnostics, or undefined when that file is
  * already being compiled.
  *
- * Returns { name, local, loc, arity, table } for every import, reporting the
- * ones that cannot be resolved. arity is the number of parameters of an
- * imported function, and table the table an imported const is bound to.
+ * Returns { name, local, loc, arity, minArity, table } for every import,
+ * reporting the ones that cannot be resolved. arity is the number of
+ * parameters of an imported function, minArity the number a call must pass,
+ * and table the table an imported const is bound to.
  */
 export function resolveImports(imports, context, diagnostics) {
   return imports.map((entry) => {
-    const resolved = { name: entry.name, local: entry.local, loc: entry.loc, arity: null, table: undefined };
+    const resolved = { name: entry.name, local: entry.local, loc: entry.loc, arity: null, minArity: null, table: undefined };
     const module = loadModule(entry.path, context);
     if (!module) {
       diagnostics.error(
@@ -55,7 +56,7 @@ export function resolveImports(imports, context, diagnostics) {
       );
       return resolved;
     }
-    return { ...resolved, arity: definition.arity, table: definition.table };
+    return { ...resolved, arity: definition.arity, minArity: definition.minArity, table: definition.table };
   });
 }
 

@@ -137,11 +137,29 @@ MAP(ref("A1:A3"), (x) => x * 2);         // an inline LAMBDA
 
 - Functions may read the constants and parameters of the scopes around them, as closures do.
 - A function may be passed as a value, as in `MAP(range, double)`, or take no parameters.
-- A call must pass exactly the declared number of arguments, because a `LAMBDA` called with the wrong number of arguments returns `#VALUE!`.
+- A call must pass the declared number of arguments, leaving out only those of [parameters with defaults](#default-parameters), because a `LAMBDA` called with the wrong number of arguments returns `#VALUE!`.
 - Recursion is reported, because `LET` cannot bind a `LAMBDA` that calls itself. A recursive function can be [defined as a workbook name](#defining-names), where Excel allows recursion, and imported where it is used.
-- Default parameters, rest parameters, destructuring, `async` functions, generators and named function expressions are reported.
+- Rest parameters, destructuring, `async` functions, generators and named function expressions are reported.
 
 Reading a `const` before its declaration has run is reported, as JavaScript would throw at that point. That includes reads through a function called too early, and reads in a callback that runs while the value is computed, as in `MAP`. A function may read a constant declared after it, provided it is only called after that constant exists.
+
+### Default parameters
+
+A parameter with a default value becomes an optional `LAMBDA` parameter, written in brackets. `ISOMITTED` tells whether a call left it out, and the body reads the default in that case:
+
+```js
+function withTax(amount, taxRate = 0.05) {
+  return amount * (1 + taxRate);
+}
+// withTax: =LAMBDA(amount,[taxRate],amount*(1+IF(ISOMITTED(taxRate),0.05,taxRate)))
+```
+
+`withTax(100)` and `withTax(100, 0.1)` are both valid calls, from the program or, for a [definition](#defining-names), from any cell, where Excel's formula tooltip shows `[taxRate]` as optional. When the body reads the parameter more than once, the `IF` is a `LET` step, so it is calculated once.
+
+- Parameters with defaults come last: a parameter without one cannot follow them, because a call can only leave out its last arguments.
+- A default may read the parameters before it, and the constants and functions around the function, but not the function's own declarations.
+- The default says nothing about the value a call passes. `flag = true` does not make `flag` a boolean, so `if (flag)` tests it as JavaScript would test any value.
+- Write `true` and `false` for booleans. `TRUE` is the name of an Excel function.
 
 ## Workbook names
 
