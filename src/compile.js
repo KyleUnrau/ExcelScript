@@ -1,10 +1,13 @@
+import { resolve } from 'node:path';
 import { parse } from 'acorn';
 import { analyze } from './analyze.js';
 import { DiagnosticBag } from './diagnostics.js';
 import { emitCompact, emitFormula } from './emit.js';
+import { extractImports } from './imports.js';
 import { children } from './ir.js';
 import { LIMITS } from './limits.js';
 import { lowerScript } from './lower.js';
+import { defaultReadFile, resolveImports } from './modules.js';
 import { assignNames } from './names.js';
 import { optimize } from './optimize.js';
 
@@ -14,26 +17,59 @@ const FORMATS = new Set(['compact', 'pretty']);
  * Compiles Excel Script source, the body of a function that ends with a
  * return, into one Excel formula.
  *
+ * A script without a return defines names instead: each top-level const and
+ * function compiles to a formula of its own, to save in the workbook's Name
+ * Manager under its name. The result then has definitions in place of formula.
+ *
+ * A script imports definitions from other files, as in
+ * import sumLedgerTillDate from workbook/sumLedgerColumn.js; and the compiler
+ * reads those files to check what is imported.
+ *
  * @param {string} source
- * @param {{ format?: 'compact' | 'pretty' }} [options]
- *   compact (the default) writes the formula on one line, ready to paste into
- *   a cell. pretty breaks LET, LAMBDA and long calls over indented lines for
- *   the formula bar.
- * @returns {{ ok: boolean, formula: string | null, diagnostics: object[] }}
- *   formula starts with "=" and is null when any diagnostic is an error.
- *   Each diagnostic has severity, code, message, an optional hint, and 1-based
- *   line, column, endLine and endColumn.
+ * @param {{ format?: 'compact' | 'pretty', filename?: string, readFile?: (path: string) => string }} [options]
+ *   format: compact (the default) writes the formula on one line, ready to
+ *   paste into a cell. pretty breaks LET, LAMBDA and long calls over indented
+ *   lines for the formula bar.
+ *   filename: the path of the source. Imports are relative to its folder, or
+ *   to the current folder without it.
+ *   readFile: reads an imported file, by absolute path, as text. Defaults to
+ *   reading it from disk.
+ * @returns {{ ok: boolean, formula: string | null, definitions?: { name: string, formula: string }[] | null, diagnostics: object[] }}
+ *   formula starts with "=" and is null when any diagnostic is an error, or
+ *   when the script defines names. definitions is only present when the
+ *   script defines names, in source order, and is null when any diagnostic is
+ *   an error. Each diagnostic has severity, code, message, an optional hint,
+ *   and 1-based line, column, endLine and endColumn.
  */
 export function compile(source, options = {}) {
   if (typeof source !== 'string') throw new TypeError('compile() expects the source text as a string.');
   const format = options.format ?? 'compact';
   if (!FORMATS.has(format)) throw new TypeError(`Unknown format "${format}". Use "compact" or "pretty".`);
 
+  const shared = { readFile: options.readFile ?? defaultReadFile, modules: new Map(), active: new Set() };
+  return compileFile(source, format, options.filename, shared);
+}
+
+// Compiles one file, sharing the files read so far with the files it imports
+// from. active holds the files being compiled, so a file that imports from a
+// file importing from it is not compiled again.
+function compileFile(source, format, filename, shared) {
+  const path = filename === undefined ? undefined : resolve(filename);
+  const context = {
+    filename: path,
+    readFile: shared.readFile,
+    modules: shared.modules,
+    check: (importedPath, importedSource) => {
+      if (shared.active.has(importedPath)) return undefined;
+      return compileFile(importedSource, 'compact', importedPath, shared).diagnostics;
+    },
+  };
+  if (path) shared.active.add(path);
   try {
-    const first = compileOnce(source, format, true);
+    const first = compileOnce(source, format, true, context);
     // Substituting single-use calculations nests functions more deeply. When
     // that crosses Excel's limit, try again keeping each const as a LET step.
-    return first.tooDeep ? compileOnce(source, format, false).result : first.result;
+    return first.tooDeep ? compileOnce(source, format, false, context).result : first.result;
   } catch (error) {
     // The compiler walks the syntax tree recursively, so an expression nested
     // thousands of levels deep, such as thousands of nested calls, can run
@@ -42,6 +78,8 @@ export function compile(source, options = {}) {
     const diagnostics = new DiagnosticBag();
     reportTooComplex(diagnostics, { line: 1, column: 0 });
     return { ok: false, formula: null, diagnostics: diagnostics.sorted() };
+  } finally {
+    if (path) shared.active.delete(path);
   }
 }
 
@@ -54,20 +92,24 @@ function reportTooComplex(diagnostics, position) {
   );
 }
 
-function compileOnce(source, format, inlineSingleUse) {
+function compileOnce(source, format, inlineSingleUse, context) {
   const diagnostics = new DiagnosticBag();
-  const finish = (formula, tooDeep = false) => ({
-    result: {
-      ok: !diagnostics.hasErrors,
-      formula: diagnostics.hasErrors ? null : formula,
-      diagnostics: diagnostics.sorted(),
-    },
-    tooDeep,
-  });
+  const finish = (formula, tooDeep = false, definitions = undefined) => {
+    const result = { ok: !diagnostics.hasErrors, formula: diagnostics.hasErrors ? null : formula };
+    if (definitions !== undefined) result.definitions = diagnostics.hasErrors ? null : definitions;
+    result.diagnostics = diagnostics.sorted();
+    return { result, tooDeep };
+  };
+
+  const { text, imports: written } = extractImports(source, diagnostics);
+  if (diagnostics.hasErrors) return finish(null);
+  // An import that cannot be resolved is still declared, so its uses do not
+  // add "not declared" errors.
+  const imports = resolveImports(written, context, diagnostics);
 
   let program;
   try {
-    program = parse(source, {
+    program = parse(text, {
       ecmaVersion: 'latest',
       sourceType: 'script',
       allowReturnOutsideFunction: true,
@@ -92,7 +134,21 @@ function compileOnce(source, format, inlineSingleUse) {
     return finish(null);
   }
 
-  const { body, referenceNames } = lowerScript(program, diagnostics);
+  const { body, definitions, referenceNames } = lowerScript(program, diagnostics, imports);
+  if (definitions) {
+    if (diagnostics.hasErrors) return finish(null, false, null);
+    for (const definition of definitions) analyze(definition.body, diagnostics);
+    if (diagnostics.hasErrors) return finish(null, false, null);
+    let tooDeep = false;
+    const compiled = definitions.map(({ name, body: root }) => {
+      optimize(root, { inlineSingleUse });
+      assignNames(root, referenceNames);
+      const formula = emitFormula(root, format);
+      if (checkLimits(root, formula, diagnostics)) tooDeep = true;
+      return { name, formula };
+    });
+    return finish(null, tooDeep && inlineSingleUse, compiled);
+  }
   if (diagnostics.hasErrors) return finish(null);
   analyze(body, diagnostics);
   if (diagnostics.hasErrors) return finish(null);

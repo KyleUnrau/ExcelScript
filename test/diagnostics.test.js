@@ -48,11 +48,19 @@ describe('unknown identifiers', () => {
 });
 
 describe('missing returns', () => {
+  // A script that declares names and returns nothing defines them instead;
+  // see workbook-names.test.js.
   it('point to the end of the script', () => {
-    const found = error('const x = SUM(ref("A1"));');
+    const found = error('"use strict";');
     assert.equal(found.code, 'missing-return');
     assert.equal(found.message, 'The script must end with a return statement.');
-    assert.equal(at(found), '1:26');
+    assert.equal(at(found), '1:14');
+  });
+
+  it('are reported for a script with an if statement and no other return', () => {
+    const found = error('const x = ref("A1");\nif (x > 0) return 1;');
+    assert.equal(found.code, 'missing-return');
+    assert.match(found.message, /^When this condition is false, the script ends/);
   });
 
   it('point to the start of an empty script', () => {

@@ -3,9 +3,9 @@
 // then an Excel function. Anything outside the supported subset is reported
 // here with its source location.
 
-import { lookupExcelFunction } from './excel-functions.js';
+import { EXCEL_FUNCTION_NAMES, lookupExcelFunction } from './excel-functions.js';
 import { pointLoc } from './diagnostics.js';
-import { parseReference } from './references.js';
+import { parseReference, workbookNameProblem } from './references.js';
 import { children } from './ir.js';
 import { LIMITS } from './limits.js';
 
@@ -106,14 +106,78 @@ class Scope {
 }
 
 /**
- * Lowers a parsed script. Returns { body, referenceNames }: the top-level
- * block, and the upper-case workbook and table names that ref() mentions.
+ * Lowers a parsed script. imports lists the workbook names the script
+ * imports (see imports.js).
+ *
+ * A script that returns a value gives { body, referenceNames }: the top-level
+ * block, and the upper-case workbook and table names the formula mentions.
+ *
+ * A script without a return defines names: each top-level const and function
+ * becomes a formula of its own, for the workbook's Name Manager. That gives
+ * { definitions, referenceNames }, where each definition is { name, loc, body }
+ * and body is a block with no bindings whose result is the value. The
+ * definitions refer to one another by name, as workbook names do.
  */
-export function lowerScript(program, diagnostics) {
+export function lowerScript(program, diagnostics, imports = []) {
   const lowerer = new Lowerer(diagnostics);
-  const body = lowerer.lowerBody(program.body, new Scope(null, null), { kind: 'script', node: program });
+  const scope = new Scope(null, null);
+  const imported = imports.map((entry) => lowerer.declareImport(scope, entry)).filter(Boolean);
+
+  let result;
+  if (definesNames(program.body)) {
+    lowerer.definesNames = true;
+    const bindings = lowerer.lowerBody(program.body, scope, { kind: 'definitions', node: program });
+    result = { definitions: lowerer.collectDefinitions(bindings) };
+  } else {
+    result = { body: lowerer.lowerBody(program.body, scope, { kind: 'script', node: program }) };
+  }
   lowerer.finishSpecializations();
-  return { body, referenceNames: lowerer.referenceNames };
+
+  if (!diagnostics.hasErrors) {
+    for (const binding of imported) {
+      if (binding.refs === 0) diagnostics.warning('unused-binding', `\`${binding.name}\` is imported but never used.`, binding.loc);
+    }
+  }
+  return { ...result, referenceNames: lowerer.referenceNames };
+}
+
+/**
+ * True when a script defines names: it declares something at the top level
+ * and has no return there. An if statement at the top level returns, or is
+ * reported as a missing return.
+ */
+export function definesNames(statements) {
+  const declares = statements.some((statement) => statement.type === 'VariableDeclaration' || statement.type === 'FunctionDeclaration');
+  const returns = statements.some((statement) => statement.type === 'ReturnStatement' || statement.type === 'IfStatement');
+  return declares && !returns;
+}
+
+/**
+ * The names a script that defines names declares at the top level, read
+ * from its syntax: { name, arity, table }. arity is the number of parameters
+ * of a function, or null for another value; table is the table a const bound
+ * to ref("Table") names.
+ */
+export function declaredNames(statements) {
+  const names = [];
+  for (const statement of statements) {
+    if (statement.type === 'FunctionDeclaration') {
+      names.push({ name: statement.id.name, arity: statement.params.length, table: undefined });
+    } else if (statement.type === 'VariableDeclaration' && statement.kind === 'const') {
+      for (const { id, init } of statement.declarations) {
+        if (id.type !== 'Identifier') continue;
+        names.push({ name: id.name, arity: isFunctionNode(init) ? init.params.length : null, table: referencedTable(init) });
+      }
+    }
+  }
+  return names;
+}
+
+function referencedTable(init) {
+  if (init?.type !== 'CallExpression' || init.callee.type !== 'Identifier' || init.callee.name !== 'ref') return undefined;
+  const text = init.arguments.length === 1 ? textValue(init.arguments[0]) : undefined;
+  const parsed = text === undefined ? undefined : parseReference(text);
+  return parsed?.ok && parsed.names.length === 1 && parsed.names[0] === text ? text : undefined;
 }
 
 // Stands for the script itself in the graph of which function uses which.
@@ -131,6 +195,55 @@ class Lowerer {
     this.deferredErrors = [];
     this.specialized = [];
     this.tableParameterCache = new Map();
+    // True when the script defines names rather than returning a value.
+    this.definesNames = false;
+  }
+
+  // An imported name reads as the workbook name it imports, as ref("Name")
+  // would, and the formula keeps it free so no LET name hides it. The file
+  // that defines it gives the number of parameters of a function, and the
+  // table a const is bound to, so its columns can be read.
+  declareImport(scope, { name, local, loc, arity = null, table }) {
+    const binding = this.declare(scope, { name: local, loc }, 'workbook', 0);
+    if (!binding) return undefined;
+    binding.workbookName = name;
+    binding.arity = arity;
+    binding.importedTable = table;
+    this.referenceNames.add(name.toUpperCase());
+    return binding;
+  }
+
+  // The name a definition is written under is its identifier, unchanged, so
+  // it must be one Excel accepts, and two definitions must differ by more
+  // than case.
+  collectDefinitions(bindings) {
+    const definitions = [];
+    const seen = new Map();
+    for (const binding of bindings) {
+      const upper = binding.name.toUpperCase();
+      const problem = workbookNameProblem(binding.name);
+      if (problem) {
+        this.diagnostics.error('invalid-name', `\`${binding.name}\` cannot be a workbook name: ${problem}.`, binding.loc, 'Rename it.');
+      } else if (EXCEL_FUNCTION_NAMES.has(upper)) {
+        this.diagnostics.error(
+          'invalid-name',
+          `\`${binding.name}\` is the name of an Excel function, so it cannot name a definition.`,
+          binding.loc,
+          'Rename it.',
+        );
+      } else if (seen.has(upper)) {
+        this.diagnostics.error(
+          'duplicate-declaration',
+          `\`${binding.name}\` differs from \`${seen.get(upper)}\` only by case, and Excel ignores case in names.`,
+          binding.loc,
+        );
+      }
+      seen.set(upper, binding.name);
+      this.referenceNames.add(upper);
+      const loc = (binding.fnNode ?? binding.init)?.loc ?? binding.loc;
+      definitions.push({ name: binding.name, loc: binding.loc, body: { kind: 'block', bindings: [], result: binding.value, loc } });
+    }
+    return definitions;
   }
 
   // A function that reads columns from a parameter is only correct for the
@@ -193,6 +306,9 @@ class Lowerer {
   // statements whose branches return, and a final return. Function
   // declarations are hoisted, so they may also follow the return, as helpers
   // often do in JavaScript.
+  //
+  // The body of a script that defines names has only declarations, and gives
+  // the list of its bindings rather than a block.
   //
   // An if statement without an else splits the body into segments. The
   // statements after it only run when its condition is false, so the next
@@ -301,10 +417,21 @@ class Lowerer {
       }
     }
 
+    // Definitions are workbook names, so uses of them, including their own
+    // uses in recursion, are written as the name. The caller takes the
+    // bindings from here.
+    const defining = context.kind === 'definitions';
+    if (defining) for (const binding of bindings) binding.definition = true;
+
     for (const { binding, node } of pending) {
       if (!node) binding.value = ERROR; // let x; already reported
       else if (node.type === 'FunctionDeclaration' || isFunctionNode(node)) binding.value = this.lowerFunction(node, scope, binding.name, binding);
       else binding.value = this.lowerExpression(node, scope);
+    }
+
+    if (defining) {
+      for (const check of inspect) check();
+      return bindings;
     }
 
     for (const segment of segments) {
@@ -446,7 +573,7 @@ class Lowerer {
         'missing-return',
         'The script must end with a return statement.',
         loc,
-        'Return the value the cell should show, for example: return total;',
+        'Return the value the cell should show, for example: return total; or declare names with const and function to define them for the Name Manager.',
       );
     } else {
       const end = context.node.loc.end;
@@ -703,7 +830,9 @@ class Lowerer {
       }
     }
     if (object.type === 'Identifier' && scope.lookup(object.name)?.kind === 'param') {
-      scope.lookup(object.name).refs++;
+      const binding = scope.lookup(object.name);
+      binding.refs++;
+      if (this.definesNames) return this.lowerParameterColumn(node, scope, binding);
       const report = () => this.unsupported(
         node,
         'A parameter\'s columns can only be read when the function is given a table, and here it is given another value.',
@@ -713,6 +842,21 @@ class Lowerer {
       return ERROR;
     }
     return this.unsupported(node, 'Property access is not supported.');
+  }
+
+  // A function defined for the Name Manager is called from other formulas,
+  // so it cannot be written for the tables they pass. A parameter's column is
+  // looked up among the headers in the row above the range the call passes,
+  // which is the header row when the call passes a table such as CADLedger.
+  // OFFSET is the only way to reach that row, and it is volatile: Excel
+  // recalculates a formula that calls the function after every change.
+  lowerParameterColumn(node, scope, binding) {
+    const name = node.computed ? this.lowerExpression(node.property, scope) : { kind: 'str', value: node.property.name, loc: node.property.loc };
+    const range = () => ({ kind: 'local', binding, loc: node.object.loc });
+    const number = (value) => ({ kind: 'num', value });
+    const headers = { kind: 'call', name: 'OFFSET', args: [range(), number(-1), number(0), number(1)], loc: node.object.loc };
+    const position = { kind: 'call', name: 'XMATCH', args: [name, headers], loc: node.property.loc };
+    return { kind: 'call', name: 'INDEX', args: [range(), number(0), position], loc: node.loc };
   }
 
   // The text of a text literal, or of a const bound to one.
@@ -731,6 +875,7 @@ class Lowerer {
     if (node.type === 'Identifier') {
       const binding = scope.lookup(node.name);
       if (binding?.table) return binding.table;
+      if (binding?.kind === 'workbook') return binding.importedTable;
       if (binding?.kind !== 'const' || !binding.init) return undefined;
       call = binding.init;
       scope = binding.scope;
@@ -876,6 +1021,10 @@ class Lowerer {
       binding.refs++;
       return this.lowerReferenceText(binding.table, node, node);
     }
+    if (binding && isWorkbookName(binding)) {
+      binding.refs++;
+      return workbookReference(binding, node);
+    }
     if (binding) {
       binding.refs++;
       if (binding.fnNode) this.functionUses.push([this.currentFunction, binding]);
@@ -971,6 +1120,14 @@ class Lowerer {
 
     if (callee.type === 'Identifier') {
       const binding = scope.lookup(callee.name);
+      if (binding && isWorkbookName(binding)) {
+        // A workbook LAMBDA receives tables as they are; one defined here
+        // finds their columns by header (see lowerParameterColumn).
+        binding.refs++;
+        const args = this.lowerArguments(node, scope);
+        this.checkArity(binding.name, binding.arity, args.length, node);
+        return { kind: 'apply', callee: workbookReference(binding, callee), args, loc: node.loc };
+      }
       if (binding) {
         binding.refs++;
         const tables = this.tablesPassed(binding, node, scope);
@@ -1183,6 +1340,16 @@ class Lowerer {
       'Use HSTACK or VSTACK to build an array from calculated values.',
     );
   }
+}
+
+// An imported name, or a definition in a script that defines names: both are
+// names in the workbook, written into the formula as they are.
+function isWorkbookName(binding) {
+  return binding.kind === 'workbook' || binding.definition === true;
+}
+
+function workbookReference(binding, node) {
+  return { kind: 'ref', text: binding.workbookName ?? binding.name, loc: node.loc };
 }
 
 function patternIdentifiers(pattern) {
