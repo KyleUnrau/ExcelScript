@@ -28,8 +28,8 @@ describe('unknown identifiers', () => {
   });
 
   it('explain JavaScript values Excel does not have', () => {
-    assert.match(error('return undefined;').hint, /no undefined value/);
     assert.match(error('return NaN;').hint, /NA\(\)/);
+    assert.match(error('return Infinity;').hint, /infinite/);
   });
 
   it('suggest calling an Excel function that is used as a value', () => {
@@ -93,18 +93,16 @@ describe('unsupported syntax', () => {
     ['var x = 1; return x;', '1:1', /`var` declarations/],
     ['for (const v of [1]) {} return 1;', '1:1', /Loops/, /MAP, REDUCE, SCAN/],
     ['while (true) {} return 1;', '1:1', /Loops/],
-    ['if (true) { return 1; } return 2;', '1:1', /`if` statements/, /test \? a : b/],
+    ['switch (1) { case 1: } return 2;', '1:1', /`switch` statements/, /SWITCH/],
+    ['if (true) { return 1; } { } return 2;', '1:25', /Nested blocks/],
     ['const x = 1; x = 2; return x;', '1:14', /Assignment/],
     ['const x = 1; x++; return x;', '1:14', /`\+\+` and `--`/],
     ['SUM(1); return 1;', '1:1', /expression statement has no effect/],
-    ['return 1 && 2;', '1:8', /&&/, /AND\(a, b\)/],
-    ['return 1 || 2;', '1:8', /\|\|/, /OR\(a, b\)/],
     ['return 7 % 2;', '1:8', /%/, /MOD\(a, b\)/],
     ['return 6 & 3;', '1:8', /&/, /CONCAT/],
     ['return +ref("A1");', '1:8', /Unary \+/, /VALUE/],
     ['return typeof 1;', '1:8', /typeof/],
     ['return { a: 1 };', '1:8', /Object literals/],
-    ['return null;', '1:8', /null/],
     ['return /a+/;', '1:8', /Regular expression/, /REGEXTEST/],
     ['return 10n;', '1:8', /BigInt/],
     ['return `a${1}`;', '1:8', /placeholders/, /CONCAT/],
@@ -156,10 +154,166 @@ describe('unsupported syntax', () => {
     assert.equal(error('function f(a, a) { return a; }\nreturn f(1, 2);').code, 'duplicate-declaration');
   });
 
-  it('refuses + with text, which Excel cannot add', () => {
-    const found = error('return "Total: " + ref("A1");');
-    assert.equal(found.code, 'text-concatenation');
-    assert.match(found.hint, /CONCAT\(a, b\)/);
+});
+
+describe('if statements', () => {
+  it('report a script that ends after an if without returning', () => {
+    const found = error('const x = ref("A1");\nif (x > 0) return 1;');
+    assert.equal(found.code, 'missing-return');
+    assert.equal(found.message, 'When this condition is false, the script ends without returning a value.');
+    assert.deepEqual([found.line, found.column, found.endColumn], [2, 5, 10]);
+    assert.match(found.hint, /return "";/);
+  });
+
+  it('name the function that ends after an if without returning', () => {
+    const found = error('function f(x) {\n  if (x > 0) return 1;\n}\nreturn f(1);');
+    assert.equal(found.message, 'When this condition is false, function `f` ends without returning a value.');
+    assert.equal(at(found), '2:7');
+  });
+
+  it('report a branch that does not return', () => {
+    const found = error('if (ref("A1")) {\n  const y = 1;\n}\nreturn 2;');
+    assert.equal(found.code, 'missing-return');
+    assert.equal(found.message, 'This branch of the `if` statement must end with a return statement.');
+    assert.equal(at(found), '3:1');
+  });
+
+  it('report an else branch that does not return', () => {
+    const found = error('if (ref("A1")) return 1;\nelse { const y = 1; }\nreturn 2;');
+    assert.equal(found.message, 'This branch of the `if` statement must end with a return statement.');
+    assert.equal(at(found), '2:21');
+  });
+
+  it('report a const that is read before an if declared above it returns', () => {
+    const found = error('if (ref("A1") > k) return 1;\nconst k = 2;\nreturn k;');
+    assert.equal(found.code, 'used-before-declaration');
+    assert.equal(found.message, '`k` is used before its declaration has run.');
+    assert.equal(at(found), '1:17');
+    assert.match(found.hint, /after the `if` on line 1 only runs when its condition is false/);
+  });
+
+  it('report a const read through a function called before the if', () => {
+    const found = error('if (ref("A1")) return f(1);\nconst k = SUM(ref("B1:B3"));\nfunction f(v) { return v + k; }\nreturn f(2);');
+    assert.equal(found.message, '`k` is used through the call to `f` before its declaration has run.');
+    assert.equal(at(found), '1:23');
+  });
+
+  it('report code after an if whose branches both return', () => {
+    const found = error('if (ref("A1")) return 1; else return 2;\nconst x = 3;');
+    assert.equal(found.code, 'unreachable-code');
+    assert.equal(at(found), '2:1');
+  });
+});
+
+describe('null', () => {
+  const cases = [
+    ['return null + 1;', '1:8'],
+    ['return 2 * undefined;', '1:12'],
+    ['return -null;', '1:9'],
+    ['const n = null;\nreturn ref("A1") - n;', '2:20'],
+  ];
+  for (const [source, location] of cases) {
+    it(`reports arithmetic with null: ${source}`, () => {
+      const found = error(source);
+      assert.equal(found.code, 'null-arithmetic');
+      assert.equal(at(found), location);
+      assert.match(found.hint, /Use 0 in place of null/);
+    });
+  }
+});
+
+describe('table columns', () => {
+  it('explain a column named by a variable', () => {
+    const found = error('const ledger = ref("CADLedger");\nreturn SUM(ledger[DR]);');
+    assert.equal(found.code, 'unsupported-syntax');
+    assert.equal(found.message, '`ledger[DR]` reads the property named by the value of `DR`, which is not a column name.');
+    assert.equal(found.hint, 'To read the DR column, write ledger.DR, ledger["DR"], or ref("CADLedger[DR]").');
+  });
+
+  it('refuse columns of a parameter when the function is given something other than a table', () => {
+    for (const source of [
+      'function f(t) { return SUM(t.DR); }\nreturn f(ref("CADLedger")) + f(ref("A1:B2"));',
+      'function f(t) { return SUM(t.DR); }\nreturn MAP(ref("A1:A2"), f);',
+    ]) {
+      const found = error(source);
+      assert.equal(found.code, 'unsupported-syntax');
+      assert.equal(at(found), '1:28');
+      assert.match(found.message, /only be read when the function is given a table/);
+      assert.match(found.hint, /writes a copy of the function/);
+    }
+  });
+
+  it('report a problem in a function written for two tables once', () => {
+    const found = errors('function f(t) { return SUM(t.DR) + missing; }\nreturn f(ref("A")) + f(ref("B"));');
+    assert.deepEqual(found.map((item) => `${item.code} ${at(item)}`), ['unknown-identifier 1:36']);
+  });
+
+  it('refuse other property access', () => {
+    assert.match(error('const r = ref("A1:B2"); return r.x;').message, /^Property access is not supported/);
+  });
+});
+
+describe('errors inside unsupported statements', () => {
+  it('are reported along with the statement', () => {
+    const found = errors('const a = ref("A1");\nwhile (a < limit) { const b = a % 2; }\nreturn a;');
+    assert.deepEqual(found.map((item) => `${item.code} ${at(item)}`), [
+      'unsupported-syntax 2:1',
+      'unknown-identifier 2:12',
+      'unsupported-syntax 2:31',
+    ]);
+  });
+
+  it('do not include the assignments and declarations a loop needs', () => {
+    const found = errors('const xs = ref("A1:A3");\nfor (let i = 0; i < 3; i++) { const v = INDEX(xs, i); }\nreturn xs;');
+    assert.deepEqual(found.map((item) => item.code), ['unsupported-syntax']);
+  });
+});
+
+describe('unused bindings', () => {
+  it('are not reported in a scope with errors, where a use may have been hidden', () => {
+    const result = compile('const a = ref("A1");\nconst unused = 1;\nreturn a.b;');
+    assert.deepEqual(result.diagnostics.map((item) => item.code), ['unsupported-syntax']);
+  });
+
+  it('are still reported in a function without errors, even when the script has some', () => {
+    const result = compile('function f() { const unused = 1; return 2; }\nconst b = f();\nreturn b + c;');
+    assert.deepEqual(result.diagnostics.map((item) => item.code), ['unused-binding', 'unknown-identifier']);
+  });
+});
+
+describe('a first draft with several problems', () => {
+  // The example from issue #3: only real problems are reported.
+  const source = [
+    'const ledger = ref("CADLedger");',
+    'const accountName = ref("Z$4");',
+    'const reportingDate = ref("[@Date]");',
+    'function delta(dateCriteria, ledger) {',
+    '  return SUMIFS(ledger[DR], ledger.Account, accountName, ledger.Date, dateCriteria);',
+    '}',
+    'if (COUNTIFS(ledger.Date, reportingDate) > 0 || ref("BalanceSheetDate") > reportingDate) {',
+    '  if (ref("Mode") === "Balances") return delta("<=" + reportingDate, ledger);',
+    '  return delta(reportingDate, ledger);',
+    '}',
+  ].join('\n');
+
+  it('reports the column named by a variable and the missing return, and nothing else', () => {
+    const found = compile(source).diagnostics;
+    assert.deepEqual(found.map((item) => `${item.severity} ${item.code} ${at(item)}`), [
+      'error unsupported-syntax 5:17',
+      'error missing-return 7:5',
+    ]);
+  });
+
+  it('compiles once the column is named with a string and null is returned last', () => {
+    // delta reads columns of its ledger parameter, and every call passes the
+    // ledger table, so the LAMBDA is written for that table.
+    const fixed = source.replace('ledger[DR]', 'ledger["DR"]').concat('\nreturn null;');
+    assert.equal(
+      formula(fixed),
+      '=LET(delta_,LAMBDA(dateCriteria,SUMIFS(CADLedger[DR],CADLedger[Account],Z$4,CADLedger[Date],dateCriteria)),' +
+        'IF(IF(COUNTIFS(CADLedger[Date],[@Date])>0,TRUE,BalanceSheetDate>[@Date]),' +
+        'IF(Mode="Balances",delta_("<="&[@Date]),delta_([@Date])),""))',
+    );
   });
 });
 

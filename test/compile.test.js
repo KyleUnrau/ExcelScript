@@ -103,6 +103,167 @@ describe('conditional expressions', () => {
   });
 });
 
+describe('if statements', () => {
+  it('compile an early return into IF, with the rest of the script as its third argument', () => {
+    assert.equal(formula('const d = ref("A1");\nif (d === 0) return 0;\nreturn 10 / d;'), '=IF(A1=0,0,10/A1)');
+  });
+
+  it('compile if, else if and else', () => {
+    const expected = '=IF(A1>0,1,IF(A1<0,-1,0))';
+    assert.equal(formula('const x = ref("A1"); if (x > 0) { return 1; } else if (x < 0) { return -1; } else { return 0; }'), expected);
+    assert.equal(formula('const x = ref("A1"); if (x > 0) return 1; else if (x < 0) return -1; return 0;'), expected);
+    assert.equal(formula('const x = ref("A1"); if (x > 0) return 1; if (x < 0) return -1; return 0;'), expected);
+  });
+
+  it('keep declarations after an if in the branch that runs them', () => {
+    assert.equal(
+      formula('const d = ref("A1");\nif (d === 0) return 0;\nconst q = 10 / d;\nreturn q * q;'),
+      '=IF(A1=0,0,LET(q,10/A1,q*q))',
+    );
+  });
+
+  it('bind declarations inside a branch in a LET of its own', () => {
+    assert.equal(
+      formula('const x = SUM(ref("A1:A3"));\nif (x > 10) {\n  const y = x * 2;\n  return y * y;\n}\nreturn x;'),
+      '=LET(x,SUM(A1:A3),IF(x>10,LET(y,x*2,y*y),x))',
+    );
+  });
+
+  it('give a name in a branch its own Excel name when it shadows an outer one', () => {
+    assert.equal(
+      formula('const x = SUM(ref("A1:A3"));\nif (x > 10) {\n  const X = x * 2;\n  return X * X;\n}\nreturn x * x;'),
+      '=LET(x,SUM(A1:A3),IF(x>10,LET(X_2,x*2,X_2*X_2),x*x))',
+    );
+  });
+
+  it('hoist functions above the if, unless they read a const declared after it', () => {
+    assert.equal(
+      formula('if (ref("A1") > 0) return f(1);\nreturn f(2);\nfunction f(v) { return v * 2; }'),
+      '=LET(f,LAMBDA(v,v*2),IF(A1>0,f(1),f(2)))',
+    );
+    assert.equal(
+      formula('const d = ref("A1");\nif (d === 0) return 0;\nconst k = SUM(ref("B1:B3"));\nfunction f(v) { return v + k; }\nreturn f(d) * f(1);'),
+      '=IF(A1=0,0,LET(k,SUM(B1:B3),f,LAMBDA(v,v+k),f(A1)*f(1)))',
+    );
+  });
+
+  it('work inside functions', () => {
+    assert.equal(
+      formula('function direction(x) {\n  if (x > 0) return 1;\n  if (x < 0) return -1;\n  return 0;\n}\nreturn MAP(ref("A1:A3"), direction);'),
+      '=LET(direction,LAMBDA(x,IF(x>0,1,IF(x<0,-1,0))),MAP(A1:A3,direction))',
+    );
+  });
+});
+
+describe('logical operators', () => {
+  const cases = [
+    // Comparisons are booleans, so they go straight into IF.
+    ['return ref("A1") > 0 || ref("B1") > 0;', '=IF(A1>0,TRUE,B1>0)'],
+    ['return ref("A1") > 0 && ref("B1") > 0;', '=IF(A1>0,B1>0,FALSE)'],
+    ['const d = ref("A1"); return d !== 0 && 10 / d > 1;', '=IF(A1<>0,10/A1>1,FALSE)'],
+    // Other values return an operand, tested with JavaScript's truthiness.
+    ['return ref("A1") || "default";', '=IF((A1<>"")*(A1<>0)*(A1<>FALSE),A1,"default")'],
+    ['return ref("A1") && ref("B1");', '=IF((A1<>"")*(A1<>0)*(A1<>FALSE),B1,A1)'],
+    ['return SUM(ref("A1:A3")) || "none";', '=LET(operand,SUM(A1:A3),IF(operand,operand,"none"))'],
+    ['return ref("A1") ?? "none";', '=IF(A1="","none",A1)'],
+    ['return ref("A1:A3") * 2 ?? 0;', '=LET(operand,A1:A3*2,IF(operand="",0,operand))'],
+    ['return MAP(ref("A1:A3"), (v) => v || "-");', '=MAP(A1:A3,LAMBDA(v,IF((v<>"")*(v<>0)*(v<>FALSE),v,"-")))'],
+    // Conditions.
+    ['if (ref("A1")) return 1; return 2;', '=IF((A1<>"")*(A1<>0)*(A1<>FALSE),1,2)'],
+    ['return COUNT(ref("A1:A3")) ? 1 : 2;', '=IF(COUNT(A1:A3),1,2)'],
+    ['const ok = ref("A1") > 0; return ok ? 1 : 2;', '=IF(A1>0,1,2)'],
+    ['if (ref("A1") > 0 || ref("B1")) return 1; return 2;', '=IF(IF(A1>0,TRUE,(B1<>"")*(B1<>0)*(B1<>FALSE)),1,2)'],
+    ['return !(ref("A1") > 0);', '=NOT(A1>0)'],
+    ['return !ref("A1");', '=NOT((A1<>"")*(A1<>0)*(A1<>FALSE))'],
+    ['return CONCAT(ref("A1"), "x") ? 1 : 2;', '=IF(LET(test,CONCAT(A1,"x"),(test<>"")*(test<>0)*(test<>FALSE)),1,2)'],
+  ];
+  for (const [source, expected] of cases) {
+    it(`${source} -> ${expected}`, () => assert.equal(formula(source), expected));
+  }
+});
+
+describe('null and undefined', () => {
+  const cases = [
+    ['return null;', '=""'],
+    ['return undefined;', '=""'],
+    ['if (ref("A1") > 0) return 1; return null;', '=IF(A1>0,1,"")'],
+    ['return [1, null, undefined];', '={1,"",""}'],
+    ['return ref("A1") === null;', '=A1=""'],
+    ['return ref("A1") != undefined;', '=A1<>""'],
+    ['return SUMIFS(ref("C1:C9"), ref("B1:B9"), null);', '=SUMIFS(C1:C9,B1:B9,"")'],
+    ['return "a" + null;', '="a"&""'],
+    ['const undefined = 5; return undefined;', '=5'],
+  ];
+  for (const [source, expected] of cases) {
+    it(`${source} -> ${expected}`, () => assert.equal(formula(source), expected));
+  }
+});
+
+describe('text joins', () => {
+  const cases = [
+    ['return "<=" + ref("A1");', '="<="&A1'],
+    ['return ref("A1") + " items";', '=A1&" items"'],
+    ['return "a" + 1 + 2;', '="a"&1&2'],
+    ['return 1 + 2 + "a";', '=1+2&"a"'],
+    ['return "a" + (1 + 2);', '="a"&1+2'],
+    ['return ref("A1") + ("-" + ref("B1"));', '=A1&("-"&B1)'],
+    ['return `total: ` + SUM(ref("A1:A3"));', '="total: "&SUM(A1:A3)'],
+    ['return "a" + ref("A1") === "ab";', '="a"&A1="ab"'],
+    ['const prefix = "<="; return COUNTIFS(ref("A1:A9"), prefix + ref("B1"));', '=COUNTIFS(A1:A9,"<="&B1)'],
+    ['const label = "n=" + ref("A1"); return label + "!";', '="n="&A1&"!"'],
+    ['return ref("A1") + ref("B1");', '=A1+B1'],
+  ];
+  for (const [source, expected] of cases) {
+    it(`${source} -> ${expected}`, () => assert.equal(formula(source), expected));
+  }
+});
+
+describe('table columns', () => {
+  const cases = [
+    ['const t = ref("CADLedger"); return SUM(t.DR) - SUM(t["CR"]);', '=SUM(CADLedger[DR])-SUM(CADLedger[CR])'],
+    ['return SUM(ref("CADLedger").DR);', '=SUM(CADLedger[DR])'],
+    ['const t = ref("Sales"); return SUM(t["Net Amount"]);', '=SUM(Sales[[Net Amount]])'],
+    ['const t = ref("Sales"); return SUM(t["Units #[1]"]);', "=SUM(Sales[[Units '#'[1']]])"],
+  ];
+  for (const [source, expected] of cases) {
+    it(`${source} -> ${expected}`, () => assert.equal(formula(source), expected));
+  }
+
+  it('may be read from a parameter: the function is written for the table each call passes', () => {
+    assert.equal(
+      formula('const a = ref("CADLedger");\nfunction total(t, k) { return SUM(t.DR) * k; }\nreturn total(a, 2) + total(a, 3);'),
+      '=LET(total,LAMBDA(k,SUM(CADLedger[DR])*k),total(2)+total(3))',
+    );
+    assert.equal(
+      formula('function total(t) { return ROWS(t) + SUM(t["Net Amount"]); }\nreturn total(ref("Sales"));'),
+      '=LET(total,LAMBDA(ROWS(Sales)+SUM(Sales[[Net Amount]])),total())',
+    );
+  });
+
+  it('write one copy of the function per table, named after it', () => {
+    assert.equal(
+      formula('function total(t) { return SUM(t.DR) - SUM(t.CR); }\nreturn total(ref("CADLedger")) + total(ref("USDLedger"));'),
+      '=LET(total_CADLedger,LAMBDA(SUM(CADLedger[DR])-SUM(CADLedger[CR])),' +
+        'total_USDLedger,LAMBDA(SUM(USDLedger[DR])-SUM(USDLedger[CR])),total_CADLedger()+total_USDLedger())',
+    );
+  });
+
+  it('follow a table passed on from one function to another, and into nested functions', () => {
+    assert.equal(
+      formula('function side(t, k) { return SUM(t.DR) * k; }\nfunction both(t) { return side(t, 1) + side(t, 2); }\nreturn both(ref("CADLedger"));'),
+      '=LET(side,LAMBDA(k,SUM(CADLedger[DR])*k),both,LAMBDA(side(1)+side(2)),both())',
+    );
+    assert.equal(
+      formula('function outer(t) { function inner(x) { return SUM(t.DR) * x; } return inner(1) + inner(2); }\nreturn outer(ref("CADLedger"));'),
+      '=LET(outer,LAMBDA(LET(inner,LAMBDA(x,SUM(CADLedger[DR])*x),inner(1)+inner(2))),outer())',
+    );
+  });
+
+  it('count as uses of the const that names the table', () => {
+    assert.deepEqual(compile('const t = ref("CADLedger"); return SUM(t.DR);').diagnostics, []);
+  });
+});
+
 describe('LET steps', () => {
   it('binds a calculation that is used more than once', () => {
     assert.equal(formula('const x = SUM(ref("A1:A3")); return x * x;'), '=LET(x,SUM(A1:A3),x*x)');

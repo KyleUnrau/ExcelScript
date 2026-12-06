@@ -165,9 +165,9 @@ try {
 
     # Programs that are also plain JavaScript must give the same value in
     # Excel as in Node: precedence, unary minus with **, closures, shadowing,
-    # and functions declared after the return.
+    # functions declared after the return, if statements, and joining text.
     $probe = $sheet.Range('Z1')
-    $evaluate = "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(new Function(s)())))"
+    $evaluate = "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const v=new Function(s)();console.log(typeof v==='string'?v:JSON.stringify(v))})"
     $programs = @(
         'return (-2) ** 2;',
         'return -(2 ** 2);',
@@ -182,7 +182,28 @@ try {
         'const scale = 3; const f = (x) => x * scale + 1; return f(2) + f(f(1));',
         'const x = 4 * 4; function g(x) { return x * 2; } return g(x + 1) + x;',
         'const k = 5 + 1; return h(2) + h(3); function h(n) { return n * k; }',
-        'const t = 2 * 5; const u = t * t; return u > 50 ? u - t : u + t;'
+        'const t = 2 * 5; const u = t * t; return u > 50 ? u - t : u + t;',
+        'const x = 7; if (x > 5) return x * 2; return x;',
+        'const x = -3; if (x > 0) { return 1; } else if (x < 0) { return -1; } else { return 0; }',
+        'const d = 0; if (d === 0) return 0; const q = 10 / d; return q * q;',
+        'const n = 4; if (n > 10) { const m = n * 2; return m * m; } const m = n + 1; return m * m;',
+        'const k = 3; if (k < 0) return 0; const j = k * 2; function f(v) { return v + j; } return f(1);',
+        'if (2 < 1) return f(0); return f(1); function f(v) { return v * 3; }',
+        'return "a" + 1 + 2;',
+        'return 1 + 2 + "a";',
+        'return "x" + (1 + 2) + "y";',
+        'const p = "<="; const c = p + 5; return c + "!";',
+        'return 0 || 5;',
+        'return 3 && 4;',
+        'return 0 && 4;',
+        'return (2 > 1) || (1 / 0 > 1);',
+        'const d = 0; return d !== 0 && 10 / d > 1;',
+        'return null ?? 7;',
+        'const x = 5; return x ?? "none";',
+        'const s = "abc"; return s ? 1 : 2;',
+        'const e = ""; return e || "default";',
+        'return null === null;',
+        'return !"" && !0;'
     )
     foreach ($program in $programs) {
         $expected = $program | & node -e $evaluate
@@ -195,6 +216,32 @@ try {
         Test-Equal "matches JavaScript: $program -> $formula" $actual $expected
     }
 
+    # A program that returns null leaves the cell blank.
+    $sheet.Range('B4').Formula2 = Get-FormulaFromSource 'if (2 < 1) return 1; return null;'
+    $excel.Calculate()
+    Test-Equal 'return null shows a blank cell' $sheet.Range('B4').Text ''
+
+    # Logical operators work element by element, with JavaScript's truthiness:
+    # P1:P8 hold TRUE, FALSE, 0, 5, "abc", two empty cells, and "".
+    $values = @('=TRUE', '=FALSE', '0', '5', 'abc', $null, $null, '=""')
+    for ($r = 0; $r -lt $values.Count; $r++) {
+        if ($null -ne $values[$r]) { $sheet.Range("P$($r + 1)").Formula = $values[$r] }
+    }
+    $elementwise = [ordered]@{
+        'return ref("P1:P8") || "d";' = 'TRUE|d|d|5|abc|d|d|d'
+        'return ref("P1:P8") && "x";' = 'x|FALSE|0|x|x|0|0|'
+        'return ref("P1:P8") ?? "d";' = 'TRUE|FALSE|0|5|abc|d|d|d'
+        'return MAP(ref("P1:P8"), (v) => !v);' = 'FALSE|TRUE|TRUE|FALSE|FALSE|TRUE|TRUE|TRUE'
+    }
+    foreach ($program in $elementwise.Keys) {
+        $formula = Get-FormulaFromSource $program
+        $sheet.Range('R1').Formula2 = $formula
+        $excel.Calculate()
+        $spilled = @(1..8 | ForEach-Object { $sheet.Range("R$_").Text }) -join '|'
+        $sheet.Range('R1').ClearContents() | Out-Null
+        Test-Equal "element by element: $program -> $formula" $spilled $elementwise[$program]
+    }
+
     # 65 functions on one path: the outermost plus 64 nested levels.
     foreach ($depth in 65, 66) {
         $nested = ('ABS(' * $depth) + '1' + (')' * $depth)
@@ -205,6 +252,31 @@ try {
         $texts = @(1..40 | ForEach-Object { '"' + ('x' * 200) + '"' }) + ('"' + ('x' * $last) + '"')
         $call = 'CONCAT(' + ($texts -join ',') + ')'
         Test-Limit $probe "a $(8131 + $last)-character formula" "return $call;" "=$call" ($last -eq 61)
+    }
+
+    # Table columns read through a const. The last column's name needs a
+    # second pair of brackets and escapes for [, ] and #. Adding the column
+    # moves cells to the right of the table, so this check runs last.
+    $columns = Get-FormulaFromSource 'const t = ref("CADLedger"); return SUM(t.DR) - SUM(t["CR"]) + SUM(t["Net [#1]"]);'
+    $column = $table.ListColumns.Add()
+    $column.Name = 'Net [#1]'
+    $column.DataBodyRange.Cells.Item(1).Value2 = 1000
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($column)
+    $sheet.Range('B3').Formula2 = $columns
+    $excel.Calculate()
+    Test-Equal "table columns: $columns" $sheet.Range('B3').Value2 1610.0
+
+    # A function that reads columns of a parameter is written for the table
+    # each call passes, as a LAMBDA without that parameter.
+    $specialized = @{
+        'function net(t) { return SUM(t.DR) - SUM(t["CR"]); } return net(ref("CADLedger"));' = 610.0
+        'const l = ref("CADLedger"); function side(t, k) { return SUM(t["Net [#1]"]) * k; } function both(t) { return side(t, 1) + side(t, 2); } return both(l);' = 3000.0
+    }
+    foreach ($program in $specialized.Keys) {
+        $formula = Get-FormulaFromSource $program
+        $sheet.Range('B5').Formula2 = $formula
+        $excel.Calculate()
+        Test-Equal "table parameter: $formula" $sheet.Range('B5').Value2 $specialized[$program]
     }
 } finally {
     if ($workbook) { $workbook.Close($false) }

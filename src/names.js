@@ -42,6 +42,10 @@ export function assignNames(root, referenceNames) {
   };
 
   const nameLambdas = (node, visible) => {
+    if (node.kind === 'block') {
+      nameBlock(node, visible);
+      return;
+    }
     if (node.kind !== 'lambda') {
       for (const child of children(node)) nameLambdas(child, visible);
       return;

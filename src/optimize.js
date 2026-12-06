@@ -94,6 +94,10 @@ function countUses(root) {
       visitBlock(node.body, node);
       return;
     }
+    if (node.kind === 'block') {
+      visitBlock(node, owner);
+      return;
+    }
     for (const child of children(node)) visit(child, owner);
   };
   visitBlock(root, null);

@@ -6,6 +6,7 @@
 import { lookupExcelFunction } from './excel-functions.js';
 import { pointLoc } from './diagnostics.js';
 import { parseReference } from './references.js';
+import { children } from './ir.js';
 import { LIMITS } from './limits.js';
 
 const BINARY_OPERATORS = {
@@ -26,7 +27,7 @@ const BINARY_OPERATORS = {
 
 const BINARY_HINTS = {
   '%': "Use MOD(a, b). Excel's MOD takes the sign of the divisor, while JavaScript's % takes the sign of the dividend.",
-  '&': 'JavaScript & is bitwise AND: use BITAND(a, b). To join text, use CONCAT(a, b).',
+  '&': 'JavaScript & is bitwise AND: use BITAND(a, b). To join text, use + with a text operand, or CONCAT(a, b).',
   '|': 'Use BITOR(a, b).',
   '^': 'JavaScript ^ is bitwise XOR: use BITXOR(a, b). For powers, use **.',
   '<<': 'Use BITLSHIFT(a, n).',
@@ -34,11 +35,19 @@ const BINARY_HINTS = {
   '>>>': 'Use BITRSHIFT(a, n).',
 };
 
-const LOGICAL_HINTS = {
-  '&&': 'Use AND(a, b) for single values, or (a) * (b) to combine array masks element by element.',
-  '||': 'Use OR(a, b) for single values, or (a) + (b) > 0 to combine array masks element by element.',
-  '??': 'Use IF(ISBLANK(x), fallback, x), or IFERROR(x, fallback) for errors.',
-};
+const COMPARISONS = new Set(['===', '==', '!==', '!=', '<', '<=', '>', '>=']);
+const ARITHMETIC = new Set(['-', '*', '/', '**']);
+
+// Excel functions whose result is always a boolean, or always a number, so it
+// can be an IF condition as it is. Errors pass through either way.
+const BOOLEAN_FUNCTIONS = new Set([
+  'AND', 'OR', 'NOT', 'XOR', 'TRUE', 'FALSE', 'EXACT', 'REGEXTEST', 'ISBLANK', 'ISERR', 'ISERROR', 'ISEVEN',
+  'ISODD', 'ISFORMULA', 'ISLOGICAL', 'ISNA', 'ISNONTEXT', 'ISNUMBER', 'ISOMITTED', 'ISREF', 'ISTEXT',
+]);
+const NUMBER_FUNCTIONS = new Set([
+  'SUM', 'SUMIF', 'SUMIFS', 'SUMPRODUCT', 'COUNT', 'COUNTA', 'COUNTBLANK', 'COUNTIF', 'COUNTIFS', 'ROWS',
+  'COLUMNS', 'LEN', 'ABS', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'INT', 'MOD', 'MIN', 'MAX', 'AVERAGE',
+]);
 
 const LOOP_HINT = 'Use Excel array functions such as MAP, REDUCE, SCAN, or SEQUENCE.';
 
@@ -103,13 +112,55 @@ class Scope {
 export function lowerScript(program, diagnostics) {
   const lowerer = new Lowerer(diagnostics);
   const body = lowerer.lowerBody(program.body, new Scope(null, null), { kind: 'script', node: program });
+  lowerer.finishSpecializations();
   return { body, referenceNames: lowerer.referenceNames };
 }
+
+// Stands for the script itself in the graph of which function uses which.
+const SCRIPT = { name: '(script)' };
 
 class Lowerer {
   constructor(diagnostics) {
     this.diagnostics = diagnostics;
     this.referenceNames = new Set();
+    // The local function whose body is being lowered, or SCRIPT.
+    this.currentFunction = SCRIPT;
+    // [user, used] pairs: the function, or SCRIPT, that uses a local function.
+    this.functionUses = [];
+    // Errors that only apply if their function is used: { owner, report }.
+    this.deferredErrors = [];
+    this.specialized = [];
+    this.tableParameterCache = new Map();
+  }
+
+  // A function that reads columns from a parameter is only correct for the
+  // calls that pass it a table, and those calls use copies of it written for
+  // their tables. The original is only reported, and only written into the
+  // formula, if something uses it directly. Copies get the table's name when
+  // a function has more than one version.
+  finishSpecializations() {
+    const graph = new Map();
+    for (const [user, used] of this.functionUses) {
+      if (!graph.has(user)) graph.set(user, []);
+      graph.get(user).push(used);
+    }
+    const live = new Set([SCRIPT]);
+    const stack = [SCRIPT];
+    while (stack.length > 0) {
+      for (const next of graph.get(stack.pop()) ?? []) {
+        if (!live.has(next)) {
+          live.add(next);
+          stack.push(next);
+        }
+      }
+    }
+    for (const { owner, report } of this.deferredErrors) if (live.has(owner)) report();
+    for (const original of this.specialized) {
+      if (original.specializations.size === 1 && !live.has(original)) continue;
+      for (const copy of original.specializations.values()) {
+        copy.name = [original.name, ...copy.tables.values()].join('_');
+      }
+    }
   }
 
   unsupported(node, message, hint) {
@@ -132,21 +183,33 @@ class Lowerer {
       refs: 0,
       loc: id.loc,
       excelName: null,
+      scope,
     };
     scope.bindings.set(id.name, binding);
     return binding;
   }
 
-  // A script or function body: const declarations and function declarations,
-  // then one return. Function declarations are hoisted, so they may also
-  // follow the return, as helpers often do in JavaScript.
+  // A script, function or branch body: const and function declarations, if
+  // statements whose branches return, and a final return. Function
+  // declarations are hoisted, so they may also follow the return, as helpers
+  // often do in JavaScript.
+  //
+  // An if statement without an else splits the body into segments. The
+  // statements after it only run when its condition is false, so the next
+  // segment becomes the third argument of its IF, in a LET of its own. That
+  // keeps every calculation in the branch where the source runs it.
   lowerBody(statements, scope, context) {
+    const errorsBefore = this.diagnostics.errorCount;
+    const segments = [newSegment(statements[0])];
     const bindings = [];
     const pending = [];
-    let returnStatement;
+    const inspect = [];
+    let terminal;
 
-    for (const statement of statements) {
-      if (returnStatement && statement.type !== 'FunctionDeclaration' && statement.type !== 'EmptyStatement') {
+    const list = [...statements];
+    for (let i = 0; i < list.length; i++) {
+      const statement = list[i];
+      if (terminal && statement.type !== 'FunctionDeclaration' && statement.type !== 'EmptyStatement') {
         this.diagnostics.error(
           'unreachable-code',
           'This code comes after the return statement, so it never runs.',
@@ -155,6 +218,7 @@ class Lowerer {
         );
         continue;
       }
+      const segment = segments.at(-1);
       switch (statement.type) {
         case 'VariableDeclaration':
           // After reporting let, var or destructuring, the names are still
@@ -170,11 +234,18 @@ class Lowerer {
             if (declarator.id.type !== 'Identifier') {
               this.unsupported(declarator.id, 'Destructuring is not supported.', 'Declare each value with its own const.');
               for (const id of patternIdentifiers(declarator.id)) this.declare(scope, id, 'const', bindings.length);
+              if (declarator.init) inspect.push(() => this.lowerExpression(declarator.init, scope));
               continue;
             }
             const binding = this.declare(scope, declarator.id, 'const', bindings.length);
             if (!binding) continue;
-            if (isFunctionNode(declarator.init)) binding.arity = declarator.init.params.length;
+            binding.segment = segments.length - 1;
+            if (statement.kind === 'const') binding.init = declarator.init;
+            if (isFunctionNode(declarator.init)) {
+              binding.arity = declarator.init.params.length;
+              binding.fnNode = declarator.init;
+            }
+            binding.siblings = bindings;
             bindings.push(binding);
             pending.push({ binding, node: declarator.init });
           }
@@ -182,13 +253,33 @@ class Lowerer {
         case 'FunctionDeclaration': {
           const binding = this.declare(scope, statement.id, 'function', bindings.length);
           if (!binding) break;
+          binding.segment = 0;
           binding.arity = statement.params.length;
+          binding.fnNode = statement;
+          binding.siblings = bindings;
           bindings.push(binding);
           pending.push({ binding, node: statement });
           break;
         }
         case 'ReturnStatement':
-          returnStatement = statement;
+          terminal = statement;
+          break;
+        case 'IfStatement':
+          if (alwaysReturns(statement)) {
+            terminal = statement;
+            break;
+          }
+          // The consequent returns, or is reported when it is lowered. The
+          // rest of the body is what runs when the condition is false.
+          segment.guard = statement;
+          segments.push(newSegment(list[i + 1]));
+          if (statement.alternate?.type === 'IfStatement') {
+            // if (a) return x; else if (b) ... reads as if (a) return x; if (b) ...
+            list.splice(i + 1, 0, statement.alternate);
+            segments.at(-1).start = statement.alternate.loc.start;
+          } else if (statement.alternate) {
+            inspect.push(() => this.lowerBranch(statement.alternate, scope));
+          }
           break;
         case 'EmptyStatement':
           break;
@@ -199,41 +290,156 @@ class Lowerer {
             ? EXPRESSIONS[type]
             : ['An expression statement has no effect.', 'Bind the value with const, or return it.'];
           this.unsupported(statement, message, hint);
+          inspect.push(() => this.inspectStatement(statement, scope));
           break;
         }
         default: {
           const [message, hint] = STATEMENTS[statement.type] ?? [`${statement.type} is not supported.`];
           this.unsupported(statement, message, hint);
+          inspect.push(() => this.inspectStatement(statement, scope));
         }
       }
     }
 
     for (const { binding, node } of pending) {
       if (!node) binding.value = ERROR; // let x; already reported
-      else if (node.type === 'FunctionDeclaration' || isFunctionNode(node)) binding.value = this.lowerFunction(node, scope, binding.name);
+      else if (node.type === 'FunctionDeclaration' || isFunctionNode(node)) binding.value = this.lowerFunction(node, scope, binding.name, binding);
       else binding.value = this.lowerExpression(node, scope);
     }
 
-    let result = ERROR;
-    if (!returnStatement) {
-      this.reportMissingReturn(statements, context);
-    } else if (!returnStatement.argument) {
-      this.diagnostics.error('missing-return', 'The return statement needs a value.', returnStatement.loc);
-    } else {
-      result = this.lowerExpression(returnStatement.argument, scope);
+    for (const segment of segments) {
+      if (!segment.guard) continue;
+      segment.test = this.lowerCondition(segment.guard.test, scope);
+      segment.consequent = this.lowerBranch(segment.guard.consequent, scope);
     }
 
-    for (const binding of bindings) {
-      if (binding.refs === 0) {
-        this.diagnostics.warning('unused-binding', `\`${binding.name}\` is declared but never used.`, binding.loc);
+    let result = ERROR;
+    if (!terminal) {
+      this.reportMissingReturn(statements, context, segments.at(-2)?.guard);
+    } else if (terminal.type === 'IfStatement') {
+      result = {
+        kind: 'call',
+        name: 'IF',
+        args: [this.lowerCondition(terminal.test, scope), this.lowerBranch(terminal.consequent, scope), this.lowerBranch(terminal.alternate, scope)],
+        loc: terminal.loc,
+      };
+    } else if (!terminal.argument) {
+      this.diagnostics.error('missing-return', 'The return statement needs a value.', terminal.loc);
+    } else {
+      result = this.lowerExpression(terminal.argument, scope);
+    }
+    for (const check of inspect) check();
+
+    if (segments.length > 1) this.placeInSegments(bindings, segments, result);
+
+    // An error can hide a use, for example inside syntax that was reported
+    // rather than lowered, so a scope with errors gets no unused warnings.
+    if (this.diagnostics.errorCount === errorsBefore) {
+      for (const binding of bindings) {
+        if (binding.refs === 0) {
+          this.diagnostics.warning('unused-binding', `\`${binding.name}\` is declared but never used.`, binding.loc);
+        }
       }
     }
 
-    return { kind: 'block', bindings, result, loc: context.node.loc };
+    // Build the nested blocks from the innermost segment outwards.
+    let block;
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const segment = segments[i];
+      block = {
+        kind: 'block',
+        bindings: bindings.filter((binding) => binding.segment === i),
+        result: segment.guard
+          ? { kind: 'call', name: 'IF', args: [segment.test, segment.consequent, block], loc: segment.guard.loc }
+          : result,
+        loc: i === 0 ? context.node.loc : { start: segment.start ?? context.node.loc.end, end: context.node.loc.end },
+      };
+    }
+    return block;
   }
 
-  reportMissingReturn(statements, context) {
-    if (context.kind === 'script') {
+  // The value of one branch of an if statement: a return, or a block with its
+  // own declarations that ends with one.
+  lowerBranch(node, scope) {
+    if (node.type === 'ReturnStatement') {
+      if (node.argument) return this.lowerExpression(node.argument, scope);
+      this.diagnostics.error('missing-return', 'The return statement needs a value.', node.loc);
+      return ERROR;
+    }
+    const body = node.type === 'BlockStatement' ? node.body : [node];
+    return this.lowerBody(body, new Scope(scope, scope.owner), { kind: 'branch', node });
+  }
+
+  // Each segment of a body becomes its own LET, nested inside the IF of the
+  // segment before it, so a name bound in a later segment cannot be seen from
+  // an earlier one. In JavaScript, reading such a name before its declaration
+  // has run throws, so those reads are reported.
+  //
+  // A const stays in the segment that declares it. A function moves to the
+  // first segment where every const it reads, directly or through other
+  // functions, exists: a function declaration is hoisted to the first segment
+  // when it reads none.
+  placeInSegments(bindings, segments, result) {
+    const members = new Set(bindings);
+    const isLambda = (binding) => binding.value.kind === 'lambda';
+    const lambdaRefs = new Map();
+    const cause = new Map();
+    for (const binding of bindings) {
+      if (isLambda(binding)) lambdaRefs.set(binding, collectLocals(binding.value.body, members));
+    }
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [binding, refs] of lambdaRefs) {
+        for (const { binding: target } of refs) {
+          if (target.segment > binding.segment) {
+            binding.segment = target.segment;
+            cause.set(binding, cause.get(target) ?? target);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    const check = (node, segment) => {
+      for (const { binding, loc } of collectLocals(node, members)) {
+        if (binding.segment <= segment) continue;
+        const missing = cause.get(binding) ?? binding;
+        const through = missing === binding ? '' : ` through the call to \`${binding.name}\``;
+        const guard = segments[segment].guard;
+        this.diagnostics.error(
+          'used-before-declaration',
+          `\`${missing.name}\` is used${through} before its declaration has run.`,
+          loc,
+          `Code after the \`if\` on line ${guard.loc.start.line} only runs when its condition is false. Declare \`${missing.name}\` above that \`if\`.`,
+        );
+      }
+    };
+    for (const binding of bindings) {
+      if (!isLambda(binding)) check(binding.value, binding.segment);
+    }
+    segments.forEach((segment, i) => {
+      if (segment.guard) {
+        check(segment.test, i);
+        check(segment.consequent, i);
+      }
+    });
+    check(result, segments.length - 1);
+  }
+
+  reportMissingReturn(statements, context, guard) {
+    if (guard) {
+      const subject = {
+        script: 'the script',
+        function: context.name ? `function \`${context.name}\`` : 'the function',
+        branch: 'this branch',
+      }[context.kind];
+      this.diagnostics.error(
+        'missing-return',
+        `When this condition is false, ${subject} ends without returning a value.`,
+        guard.test.loc,
+        'Add a return after the `if` for when the condition is false, for example: return "";',
+      );
+    } else if (context.kind === 'script') {
       const last = statements.at(-1);
       const loc = last ? pointLoc(last.loc.end) : pointLoc({ line: 1, column: 0 });
       this.diagnostics.error(
@@ -244,16 +450,136 @@ class Lowerer {
       );
     } else {
       const end = context.node.loc.end;
-      const loc = { start: { line: end.line, column: end.column - 1 }, end };
-      this.diagnostics.error(
-        'missing-return',
-        `${context.name ? `Function \`${context.name}\`` : 'This function'} must end with a return statement.`,
-        loc,
-      );
+      const loc = context.node.type === 'BlockStatement'
+        ? { start: { line: end.line, column: end.column - 1 }, end }
+        : context.node.loc;
+      const message = context.kind === 'branch'
+        ? 'This branch of the `if` statement must end with a return statement.'
+        : `${context.name ? `Function \`${context.name}\`` : 'This function'} must end with a return statement.`;
+      this.diagnostics.error('missing-return', message, loc);
     }
   }
 
-  lowerFunction(node, scope, name) {
+  // Lowers what an unsupported statement holds, only to report the problems
+  // inside it and to count the names it uses. The statement itself has been
+  // reported, so the statements nested in it are not reported again, and
+  // neither are the assignments and declarations a loop needs.
+  inspectStatement(statement, scope) {
+    const inner = new Scope(scope, scope.owner);
+    const declare = (pattern) => {
+      for (const id of patternIdentifiers(pattern)) {
+        if (!inner.bindings.has(id.name)) this.declare(inner, id, 'const', 0);
+      }
+    };
+    const expression = (node) => {
+      if (!node) return;
+      switch (node.type) {
+        case 'AssignmentExpression':
+          if (node.left.type === 'Identifier') {
+            const binding = inner.lookup(node.left.name);
+            if (binding) binding.refs++;
+          } else {
+            expression(node.left);
+          }
+          expression(node.right);
+          break;
+        case 'UpdateExpression':
+          expression(node.argument);
+          break;
+        case 'VariableDeclaration':
+          visit(node);
+          break;
+        default:
+          this.lowerExpression(node, inner);
+      }
+    };
+    const visit = (node) => {
+      if (!node) return;
+      switch (node.type) {
+        case 'VariableDeclaration':
+          for (const declarator of node.declarations) declare(declarator.id);
+          for (const declarator of node.declarations) expression(declarator.init);
+          break;
+        case 'FunctionDeclaration':
+          declare(node.id);
+          this.lowerFunction(node, inner, node.id.name);
+          break;
+        case 'BlockStatement':
+          node.body.forEach(visit);
+          break;
+        case 'ExpressionStatement':
+          expression(node.expression);
+          break;
+        case 'ReturnStatement':
+        case 'ThrowStatement':
+          expression(node.argument);
+          break;
+        case 'IfStatement':
+          expression(node.test);
+          visit(node.consequent);
+          visit(node.alternate);
+          break;
+        case 'ForStatement':
+          expression(node.init);
+          expression(node.test);
+          expression(node.update);
+          visit(node.body);
+          break;
+        case 'ForInStatement':
+        case 'ForOfStatement':
+          if (node.left.type === 'VariableDeclaration') node.left.declarations.forEach((declarator) => declare(declarator.id));
+          else expression(node.left);
+          expression(node.right);
+          visit(node.body);
+          break;
+        case 'WhileStatement':
+        case 'DoWhileStatement':
+          expression(node.test);
+          visit(node.body);
+          break;
+        case 'SwitchStatement':
+          expression(node.discriminant);
+          for (const switchCase of node.cases) {
+            expression(switchCase.test);
+            switchCase.consequent.forEach(visit);
+          }
+          break;
+        case 'TryStatement':
+          visit(node.block);
+          if (node.handler?.param) declare(node.handler.param);
+          visit(node.handler?.body);
+          visit(node.finalizer);
+          break;
+        case 'LabeledStatement':
+          visit(node.body);
+          break;
+        case 'WithStatement':
+          expression(node.object);
+          visit(node.body);
+          break;
+        default:
+          break;
+      }
+    };
+    visit(statement);
+  }
+
+  // binding is the local function being lowered, if it has one. A copy
+  // written for tables has binding.tables, which maps parameter positions to
+  // table names: those parameters are not LAMBDA parameters, and read as the
+  // table.
+  lowerFunction(node, scope, name, binding) {
+    if (!binding) return this.lowerFunctionBody(node, scope, name, undefined);
+    const previous = this.currentFunction;
+    this.currentFunction = binding;
+    try {
+      return this.lowerFunctionBody(node, scope, name, binding.tables);
+    } finally {
+      this.currentFunction = previous;
+    }
+  }
+
+  lowerFunctionBody(node, scope, name, tables) {
     if (node.async || node.generator) {
       return this.unsupported(node, 'Async functions and generators are not supported.');
     }
@@ -274,7 +600,9 @@ class Lowerer {
         continue;
       }
       const binding = this.declare(inner, param, 'param', lambda.params.length);
-      if (binding) lambda.params.push(binding);
+      const table = tables?.get(node.params.indexOf(param));
+      if (binding && table) binding.table = table;
+      else if (binding) lambda.params.push(binding);
     }
     if (node.params.length > LIMITS.lambdaParameters) {
       this.diagnostics.error(
@@ -306,14 +634,14 @@ class Lowerer {
       case 'BinaryExpression':
         return this.lowerBinary(node, scope);
       case 'LogicalExpression':
-        return this.unsupported(node, `The ${node.operator} operator is not supported.`, LOGICAL_HINTS[node.operator]);
+        return this.lowerLogical(node, scope);
       case 'UnaryExpression':
         return this.lowerUnary(node, scope);
       case 'ConditionalExpression':
         return {
           kind: 'call',
           name: 'IF',
-          args: [node.test, node.consequent, node.alternate].map((part) => this.lowerExpression(part, scope)),
+          args: [this.lowerCondition(node.test, scope), this.lowerExpression(node.consequent, scope), this.lowerExpression(node.alternate, scope)],
           loc: node.loc,
         };
       case 'CallExpression':
@@ -322,19 +650,163 @@ class Lowerer {
       case 'FunctionExpression':
         return this.lowerFunction(node, scope);
       case 'ArrayExpression':
-        return this.lowerArray(node);
+        return this.lowerArray(node, scope);
       case 'MemberExpression':
         if (context.asArgument) {
           const name = dottedName(node);
           const fn = name && !scope.lookup(rootName(node)) && lookupExcelFunction(name);
           if (fn) return { kind: 'builtin', name: fn, loc: node.loc };
         }
-        return this.unsupported(node, 'Property access is not supported.');
+        return this.lowerMember(node, scope);
       default: {
         const [message, hint] = EXPRESSIONS[node.type] ?? [`${node.type} is not supported.`];
         return this.unsupported(node, message, hint);
       }
     }
+  }
+
+  // table.Column and table["Column"] read a column of a table that a const
+  // names with ref, as ref("Table[Column]") would. Inside a function, a
+  // parameter holds a value rather than a table, so it has no columns to name.
+  lowerMember(node, scope) {
+    const object = node.object;
+    const table = !node.optional && this.tableName(object, scope);
+    if (table) {
+      const column = node.computed ? textValue(node.property) : node.property.name;
+      if (column !== undefined) {
+        if (object.type === 'Identifier') scope.lookup(object.name).refs++;
+        return this.lowerReferenceText(`${table}[${columnSpecifier(column)}]`, node.property, node);
+      }
+      if (node.property.type === 'Identifier') {
+        const name = object.type === 'Identifier' ? object.name : `ref("${table}")`;
+        const column = node.property.name;
+        return this.unsupported(
+          node,
+          `\`${name}[${column}]\` reads the property named by the value of \`${column}\`, which is not a column name.`,
+          `To read the ${column} column, write ${name}.${column}, ${name}["${column}"], or ref("${table}[${column}]").`,
+        );
+      }
+    }
+    if (object.type === 'Identifier' && scope.lookup(object.name)?.kind === 'param') {
+      scope.lookup(object.name).refs++;
+      const report = () => this.unsupported(
+        node,
+        'A parameter\'s columns can only be read when the function is given a table, and here it is given another value.',
+        'Pass ref("Table") or a const bound to it, and the compiler writes a copy of the function that reads that table. Calling the function some other way, or passing it as a value, uses it without a table.',
+      );
+      this.deferredErrors.push({ owner: this.currentFunction, report });
+      return ERROR;
+    }
+    return this.unsupported(node, 'Property access is not supported.');
+  }
+
+  // The table or workbook name that a node refers to: a const bound to
+  // ref("Name"), or the call ref("Name") itself.
+  tableName(node, scope) {
+    let call = node;
+    if (node.type === 'Identifier') {
+      const binding = scope.lookup(node.name);
+      if (binding?.table) return binding.table;
+      if (binding?.kind !== 'const' || !binding.init) return undefined;
+      call = binding.init;
+      scope = binding.scope;
+    }
+    if (call.type !== 'CallExpression' || call.callee.type !== 'Identifier' || call.callee.name !== 'ref' || scope.lookup('ref')) {
+      return undefined;
+    }
+    const text = call.arguments.length === 1 ? textValue(call.arguments[0]) : undefined;
+    const parsed = text === undefined ? undefined : parseReference(text);
+    return parsed?.ok && parsed.names.length === 1 && parsed.names[0] === text ? text : undefined;
+  }
+
+  // What the compiler can tell about the value of an expression without
+  // calculating it: 'text', 'number', 'boolean', 'null', or undefined when it
+  // cannot tell. A const is followed to its initializer.
+  //
+  // In JavaScript, + joins when either operand is text, so a + with a text
+  // operand is a join and its value is text. Otherwise it adds, and Excel's +
+  // gives a number or an error.
+  kindOf(node, scope, seen = new Set()) {
+    switch (node.type) {
+      case 'Literal':
+        if (node.value === null && !node.regex) return 'null';
+        return { string: 'text', number: 'number', boolean: 'boolean' }[typeof node.value];
+      case 'TemplateLiteral':
+        return 'text';
+      case 'Identifier': {
+        const binding = scope.lookup(node.name);
+        if (!binding) return node.name === 'undefined' ? 'null' : undefined;
+        if (binding.kind !== 'const' || !binding.init || seen.has(binding)) return undefined;
+        seen.add(binding);
+        return this.kindOf(binding.init, binding.scope, seen);
+      }
+      case 'BinaryExpression': {
+        // A chain such as a + b + c nests to the left; walk it with a loop.
+        while (node.type === 'BinaryExpression' && node.operator === '+') {
+          if (this.kindOf(node.right, scope, seen) === 'text') return 'text';
+          node = node.left;
+        }
+        if (node.type !== 'BinaryExpression') return this.kindOf(node, scope, seen) === 'text' ? 'text' : 'number';
+        if (COMPARISONS.has(node.operator)) return 'boolean';
+        return ARITHMETIC.has(node.operator) ? 'number' : undefined;
+      }
+      case 'UnaryExpression':
+        return { '!': 'boolean', '-': 'number' }[node.operator];
+      case 'LogicalExpression':
+      case 'ConditionalExpression': {
+        const [a, b] = node.type === 'LogicalExpression' ? [node.left, node.right] : [node.consequent, node.alternate];
+        const kind = this.kindOf(a, scope, seen);
+        return node.operator !== '??' && kind === this.kindOf(b, scope, seen) ? kind : undefined;
+      }
+      case 'CallExpression': {
+        const name = dottedName(node.callee);
+        if (!name || scope.lookup(rootName(node.callee))) return undefined;
+        const fn = lookupExcelFunction(name);
+        if (BOOLEAN_FUNCTIONS.has(fn)) return 'boolean';
+        return NUMBER_FUNCTIONS.has(fn) ? 'number' : undefined;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  // An expression used for its truthiness: the test of if, ?: and !, and the
+  // operands of && and || there. Excel's IF treats numbers and booleans as
+  // JavaScript does, but returns #VALUE! for text, including the "" that null
+  // becomes. A value that may be text is tested as JavaScript would test it.
+  lowerCondition(node, scope) {
+    if (node.type === 'LogicalExpression' && node.operator !== '??') {
+      const left = this.lowerCondition(node.left, scope);
+      const right = this.lowerCondition(node.right, scope);
+      const args = node.operator === '&&' ? [left, right, FALSE_NODE] : [left, TRUE_NODE, right];
+      return { kind: 'call', name: 'IF', args, loc: node.loc };
+    }
+    const value = this.lowerExpression(node, scope);
+    const kind = this.kindOf(node, scope);
+    if (kind === 'boolean' || kind === 'number') return value;
+    return bindValue('test', value, scope, node.loc, truthy);
+  }
+
+  // a && b and a || b return one of their operands, as in JavaScript, and
+  // only calculate b when a does not decide the result. IF does both: with a
+  // single condition it calculates only the branch it picks, and with an
+  // array it picks element by element. a ?? b treats "" as null.
+  lowerLogical(node, scope) {
+    const right = () => this.lowerExpression(node.right, scope);
+    const leftKind = this.kindOf(node.left, scope);
+    if (node.operator !== '??' && leftKind === 'boolean') {
+      const left = this.lowerExpression(node.left, scope);
+      const args = node.operator === '&&' ? [left, right(), FALSE_NODE] : [left, TRUE_NODE, right()];
+      return { kind: 'call', name: 'IF', args, loc: node.loc };
+    }
+    return bindValue('operand', this.lowerExpression(node.left, scope), scope, node.loc, (left) => {
+      const test = node.operator === '??'
+        ? { kind: 'binary', op: '=', left, right: { kind: 'str', value: '' } }
+        : leftKind === 'number' ? left : truthy(left);
+      // a || b keeps a when it is truthy; a && b and a ?? b keep it otherwise.
+      const args = node.operator === '||' ? [test, left, right()] : [test, right(), left];
+      return { kind: 'call', name: 'IF', args, loc: node.loc };
+    });
   }
 
   lowerLiteral(node) {
@@ -358,7 +830,7 @@ class Lowerer {
       case 'boolean':
         return { kind: 'bool', value: node.value, loc: node.loc };
       default:
-        return this.unsupported(node, '`null` has no Excel equivalent.', 'Use "" for empty text, 0, or NA() for a missing value.');
+        return nullNode(node);
     }
   }
 
@@ -376,21 +848,26 @@ class Lowerer {
 
   lowerIdentifier(node, scope, context) {
     const binding = scope.lookup(node.name);
+    if (binding?.table) {
+      binding.refs++;
+      return this.lowerReferenceText(binding.table, node, node);
+    }
     if (binding) {
       binding.refs++;
+      if (binding.fnNode) this.functionUses.push([this.currentFunction, binding]);
       return { kind: 'local', binding, loc: node.loc };
     }
     const fn = lookupExcelFunction(node.name);
     if (fn && context.asArgument && fn !== 'LET' && fn !== 'LAMBDA') {
       return { kind: 'builtin', name: fn, loc: node.loc };
     }
+    if (node.name === 'undefined') return nullNode(node);
     if (fn) {
       this.diagnostics.error('function-as-value', `\`${node.name}\` is an Excel function; call it as ${fn}(...).`, node.loc);
     } else if (node.name === 'ref') {
       this.diagnostics.error('invalid-reference', 'ref must be called with reference text, as in ref("A1:B10").', node.loc);
     } else {
       const hint = {
-        undefined: 'Excel has no undefined value. Use "" for empty text or NA() for a missing value.',
         NaN: 'Excel has no NaN value. Use NA() for a missing number.',
         Infinity: 'Excel has no infinite numbers.',
       }[node.name] ?? `Declare it with const, or use ref("${node.name}") for a workbook name.`;
@@ -409,31 +886,46 @@ class Lowerer {
       innermost = innermost.left;
     }
     let result = this.lowerExpression(innermost, scope);
+    let leftKind = this.kindOf(innermost, scope);
     for (const current of chain.reverse()) {
-      const op = BINARY_OPERATORS[current.operator];
+      let op = BINARY_OPERATORS[current.operator];
+      const rightKind = this.kindOf(current.right, scope);
       if (!op) {
         result = this.unsupported(current, `The ${current.operator} operator is not supported.`, BINARY_HINTS[current.operator]);
-      } else if (current.operator === '+' && (isText(current.left) || isText(current.right))) {
-        this.diagnostics.error(
-          'text-concatenation',
-          "Excel's + only adds numbers, so it cannot join text.",
-          current.loc,
-          'Use CONCAT(a, b) to join text.',
-        );
+      } else if (current.operator === '+' && (leftKind === 'text' || rightKind === 'text')) {
+        op = '&';
+      } else if ((ARITHMETIC.has(current.operator) || current.operator === '+') && (leftKind === 'null' || rightKind === 'null')) {
+        // Only the innermost operand can be null: every later left operand
+        // is the result of an operator.
+        this.reportNullArithmetic(leftKind === 'null' ? innermost : current.right);
         result = ERROR;
-      } else {
-        result = { kind: 'binary', op, left: result, right: this.lowerExpression(current.right, scope), loc: current.loc };
       }
+      const right = this.lowerExpression(current.right, scope);
+      if (result !== ERROR) result = { kind: 'binary', op, left: result, right, loc: current.loc };
+      leftKind = !op ? undefined : op === '&' ? 'text' : COMPARISONS.has(current.operator) ? 'boolean' : 'number';
     }
     return result;
+  }
+
+  reportNullArithmetic(node) {
+    this.diagnostics.error(
+      'null-arithmetic',
+      'null has no numeric value in Excel, so this calculation would be #VALUE!.',
+      node.loc,
+      'Use 0 in place of null, or test for it first, as in x === null ? 0 : x.',
+    );
   }
 
   lowerUnary(node, scope) {
     switch (node.operator) {
       case '-':
+        if (this.kindOf(node.argument, scope) === 'null') {
+          this.reportNullArithmetic(node.argument);
+          return ERROR;
+        }
         return { kind: 'neg', operand: this.lowerExpression(node.argument, scope), loc: node.loc };
       case '!':
-        return { kind: 'call', name: 'NOT', args: [this.lowerExpression(node.argument, scope)], loc: node.loc };
+        return { kind: 'call', name: 'NOT', args: [this.lowerCondition(node.argument, scope)], loc: node.loc };
       case '+':
         return this.unsupported(node, 'Unary + is not supported.', 'Use VALUE(x) to convert text to a number, or N(x).');
       default:
@@ -457,6 +949,9 @@ class Lowerer {
       const binding = scope.lookup(callee.name);
       if (binding) {
         binding.refs++;
+        const tables = this.tablesPassed(binding, node, scope);
+        if (tables.size > 0) return this.lowerSpecializedCall(binding, tables, node, scope);
+        if (binding.fnNode) this.functionUses.push([this.currentFunction, binding]);
         const args = this.lowerArguments(node, scope);
         this.checkArity(binding.name, binding.arity, args.length, node);
         return { kind: 'apply', callee: { kind: 'local', binding, loc: callee.loc }, args, loc: node.loc };
@@ -481,6 +976,98 @@ class Lowerer {
       return this.unsupported(callee, 'Only local functions, Excel functions, and ref("Name") can be called.');
     }
     return { kind: 'apply', callee: target, args: this.lowerArguments(node, scope), loc: node.loc };
+  }
+
+  // The arguments of a call that are tables, by position, where the function
+  // reads columns from that parameter: those calls use a copy of the function
+  // written for the tables.
+  tablesPassed(binding, node, scope) {
+    const tables = new Map();
+    if (!binding.fnNode || node.arguments.some((arg) => arg.type === 'SpreadElement')) return tables;
+    node.arguments.forEach((arg, i) => {
+      if (i >= binding.fnNode.params.length) return;
+      const table = this.tableName(arg, scope);
+      if (table && this.readsColumns(binding.fnNode, i, binding.scope)) tables.set(i, table);
+    });
+    return tables;
+  }
+
+  lowerSpecializedCall(binding, tables, node, scope) {
+    this.checkArity(binding.name, binding.arity, node.arguments.length, node);
+    const copy = this.specialize(binding, tables);
+    copy.refs++;
+    this.functionUses.push([this.currentFunction, copy]);
+    const args = [];
+    node.arguments.forEach((arg, i) => {
+      if (!tables.has(i)) args.push(this.lowerExpression(arg, scope, { asArgument: true }));
+      else if (arg.type === 'Identifier') scope.lookup(arg.name).refs++;
+    });
+    return { kind: 'apply', callee: { kind: 'local', binding: copy, loc: node.callee.loc }, args, loc: node.loc };
+  }
+
+  // The copy of a function for these tables, bound next to the function. A
+  // call inside the copy that passes the same tables on gets its own copy in
+  // turn.
+  specialize(original, tables) {
+    const key = [...tables].map(([i, table]) => `${i}:${table.toUpperCase()}`).join(',');
+    if (!original.specializations) {
+      original.specializations = new Map();
+      this.specialized.push(original);
+    }
+    let copy = original.specializations.get(key);
+    if (copy) return copy;
+    copy = {
+      ...original,
+      value: null,
+      arity: original.arity - tables.size,
+      refs: 0,
+      excelName: null,
+      tables,
+      specializations: undefined,
+    };
+    original.specializations.set(key, copy);
+    original.siblings.push(copy);
+    copy.value = this.lowerFunction(original.fnNode, original.scope, original.name, copy);
+    return copy;
+  }
+
+  // True when a function reads columns from its parameter at this position,
+  // or passes the parameter on to a function that does. It looks at the
+  // syntax, before the function is lowered; scope resolves the functions it
+  // calls that it does not declare itself.
+  readsColumns(fnNode, index, scope) {
+    const key = `${fnNode.start}:${index}`;
+    const cache = this.tableParameterCache;
+    if (cache.has(key)) return cache.get(key);
+    cache.set(key, false); // a function that passes the parameter to itself
+    const param = fnNode.params[index];
+    if (param?.type !== 'Identifier') return false;
+    const name = param.name;
+    const own = new Map();
+    for (const statement of fnNode.body.type === 'BlockStatement' ? fnNode.body.body : []) {
+      if (statement.type === 'FunctionDeclaration') own.set(statement.id.name, statement);
+      if (statement.type === 'VariableDeclaration') {
+        for (const declarator of statement.declarations) {
+          if (declarator.id.type === 'Identifier' && isFunctionNode(declarator.init)) own.set(declarator.id.name, declarator.init);
+        }
+      }
+    }
+    const resolve = (callee) => own.get(callee) ?? scope.lookup(callee)?.fnNode;
+    const found = someNode(fnNode.body, (node) => {
+      if (isFunctionNode(node) || node.type === 'FunctionDeclaration') {
+        return node.params.some((other) => other.type === 'Identifier' && other.name === name) ? 'skip' : false;
+      }
+      if (node.type === 'MemberExpression' && node.object.type === 'Identifier' && node.object.name === name) return true;
+      if (node.type === 'CallExpression' && node.callee.type === 'Identifier') {
+        const target = resolve(node.callee.name);
+        return Boolean(target) && node.arguments.some(
+          (arg, i) => arg.type === 'Identifier' && arg.name === name && this.readsColumns(target, i, scope),
+        );
+      }
+      return false;
+    });
+    cache.set(key, found);
+    return found;
   }
 
   checkArity(name, expected, actual, node) {
@@ -533,19 +1120,23 @@ class Lowerer {
       );
       return ERROR;
     }
+    return this.lowerReferenceText(text, arg, node);
+  }
+
+  lowerReferenceText(text, textNode, node) {
     const parsed = parseReference(text);
     if (!parsed.ok) {
-      this.diagnostics.error('invalid-reference', `"${text}" is not a reference Excel can use here: ${parsed.reason}.`, arg.loc);
+      this.diagnostics.error('invalid-reference', `"${text}" is not a reference Excel can use here: ${parsed.reason}.`, textNode.loc);
       return ERROR;
     }
     for (const name of parsed.names) this.referenceNames.add(name.toUpperCase());
     return { kind: 'ref', text, loc: node.loc };
   }
 
-  lowerArray(node) {
+  lowerArray(node, scope) {
     const nested = node.elements.length > 0 && node.elements.every((element) => element?.type === 'ArrayExpression');
     const rows = nested ? node.elements.map((row) => row.elements) : [node.elements];
-    const lowered = rows.map((row) => row.map((element) => this.lowerArrayElement(element, node)));
+    const lowered = rows.map((row) => row.map((element) => this.lowerArrayElement(element, node, scope)));
     if (lowered.some((row) => row.length === 0)) {
       return this.unsupported(node, 'Empty arrays are not supported.');
     }
@@ -555,17 +1146,16 @@ class Lowerer {
     return { kind: 'array', rows: lowered, loc: node.loc };
   }
 
-  lowerArrayElement(element, array) {
-    if (element?.type === 'Literal' && ['number', 'string', 'boolean'].includes(typeof element.value) && !element.regex) {
-      return this.lowerLiteral(element);
-    }
+  lowerArrayElement(element, array, scope) {
+    if (element?.type === 'Literal' && !element.regex && element.bigint === undefined) return this.lowerLiteral(element);
+    if (element?.type === 'Identifier' && element.name === 'undefined' && !scope.lookup('undefined')) return nullNode(element);
     if (element?.type === 'TemplateLiteral' && element.expressions.length === 0) return this.lowerText(element.quasis[0].value.cooked, element);
     if (element?.type === 'UnaryExpression' && element.operator === '-' && element.argument.type === 'Literal' && typeof element.argument.value === 'number') {
       return { kind: 'neg', operand: this.lowerLiteral(element.argument), loc: element.loc };
     }
     return this.unsupported(
       element ?? array,
-      'An array literal can only hold numbers, text, and true or false.',
+      'An array literal can only hold numbers, text, true or false, and null.',
       'Use HSTACK or VSTACK to build an array from calculated values.',
     );
   }
@@ -588,12 +1178,87 @@ function patternIdentifiers(pattern) {
   }
 }
 
+const TRUE_NODE = { kind: 'bool', value: true };
+const FALSE_NODE = { kind: 'bool', value: false };
+
+// null and undefined are empty text, which a cell shows as blank and which
+// compares equal to an empty cell.
+function nullNode(node) {
+  return { kind: 'str', value: '', loc: node.loc };
+}
+
+// JavaScript's truthiness, element by element: false for FALSE, 0, "" and an
+// empty cell, and true for anything else. The value is read three times, so
+// it should be a name or a reference.
+function truthy(value) {
+  const differs = (other) => ({ kind: 'binary', op: '<>', left: value, right: other });
+  return {
+    kind: 'binary',
+    op: '*',
+    left: { kind: 'binary', op: '*', left: differs({ kind: 'str', value: '' }), right: differs({ kind: 'num', value: 0 }) },
+    right: differs(FALSE_NODE),
+  };
+}
+
+// Binds a calculated value to a name in a LET of its own, so that build can
+// read it more than once. The optimizer writes a reference or a constant in
+// place when that is shorter.
+function bindValue(name, value, scope, loc, build) {
+  const binding = { name, kind: 'const', owner: scope.owner, order: 0, value, arity: null, refs: 0, loc, excelName: null };
+  return { kind: 'block', bindings: [binding], result: build({ kind: 'local', binding, loc }), loc };
+}
+
+// True when test returns true for node or a node inside it. test returns
+// 'skip' to leave out what is inside a node.
+function someNode(node, test) {
+  if (Array.isArray(node)) return node.some((item) => someNode(item, test));
+  if (!node || typeof node.type !== 'string') return false;
+  const result = test(node);
+  if (result === true) return true;
+  if (result === 'skip') return false;
+  for (const [key, value] of Object.entries(node)) {
+    if (key !== 'loc' && value && typeof value === 'object' && someNode(value, test)) return true;
+  }
+  return false;
+}
+
+function newSegment(first) {
+  return { start: first?.loc.start, guard: null, test: null, consequent: null };
+}
+
+// True when a statement returns on every path through it.
+function alwaysReturns(statement) {
+  switch (statement?.type) {
+    case 'ReturnStatement':
+      return true;
+    case 'BlockStatement':
+      return statement.body.some(alwaysReturns);
+    case 'IfStatement':
+      return alwaysReturns(statement.consequent) && alwaysReturns(statement.alternate);
+    default:
+      return false;
+  }
+}
+
+// Every use of a member binding inside node, including inside nested functions.
+function collectLocals(node, members, found = []) {
+  if (node.kind === 'local' && members.has(node.binding)) found.push({ binding: node.binding, loc: node.loc });
+  for (const child of children(node)) collectLocals(child, members, found);
+  return found;
+}
+
 function isFunctionNode(node) {
   return node?.type === 'ArrowFunctionExpression' || node?.type === 'FunctionExpression';
 }
 
-function isText(node) {
-  return (node.type === 'Literal' && typeof node.value === 'string') || node.type === 'TemplateLiteral';
+// A column name as a structured reference writes it: in a second pair of
+// brackets when it holds a space or a special character, with ' before each
+// [, ], # and '.
+const BRACKETED_COLUMN = /[\s,:.[\]#'"{}$^&*+=\-<>/]/;
+
+function columnSpecifier(column) {
+  const escaped = column.replace(/[[\]#']/g, "'$&");
+  return BRACKETED_COLUMN.test(column) ? `[${escaped}]` : escaped;
 }
 
 function textValue(node) {

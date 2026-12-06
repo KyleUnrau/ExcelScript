@@ -4,7 +4,7 @@ Excel Script is a subset of JavaScript that compiles into one Excel formula. Thi
 
 ## Program shape
 
-A program is the body of a function. It holds `const` declarations and function declarations, and ends with a `return`:
+A program is the body of a function. It holds `const` declarations, function declarations and `if` statements that return, and ends with a `return`:
 
 ```js
 const rate = ref("TaxRate");
@@ -19,7 +19,7 @@ return withTax(net);
 
 - Each `const` needs a value, and a binding cannot be reassigned. `let` and `var` are reported.
 - Function declarations are hoisted as in JavaScript, so helpers may follow the `return`. Code of any other kind after the `return` is reported as unreachable.
-- A function body follows the same rules: `const` declarations, nested function declarations, and a final `return`.
+- A function body follows the same rules: `const` declarations, nested function declarations, `if` statements that return, and a final `return`. See [`if` statements](#if-statements).
 - The returned value may be a single value or an array, which spills into neighboring cells.
 - `"use strict";` and empty statements are allowed and ignored.
 
@@ -33,7 +33,9 @@ return withTax(net);
 | `[1, 2, 3]` | `{1,2,3}` | An array constant: one row. |
 | `[[1, 2], [3, 4]]` | `{1,2;3,4}` | Rows of equal length. Elements must be numbers, text or booleans; build arrays of calculated values with `HSTACK` or `VSTACK`. |
 
-`null`, `undefined`, `NaN`, `Infinity`, regular expressions, BigInts and objects have no Excel equivalent and are reported.
+`null` and `undefined` compile to `""`. See [null and undefined](#null-and-undefined).
+
+`NaN`, `Infinity`, regular expressions, BigInts and objects have no Excel equivalent and are reported.
 
 ## References
 
@@ -45,6 +47,28 @@ return withTax(net);
 | Other sheets | `ref("Sheet2!A1:B10")`, `ref("'Quarterly Results'!$A$1")`, `ref("[Book.xlsx]Sheet1!A1")` |
 | Table columns | `ref("CADLedger[Account]")`, `ref("Table1[[#This Row],[Amount]]")`, `ref("[@Amount]")` |
 | Workbook names | `ref("BalanceSheetDate")`, `ref("Sheet1!LocalName")` |
+
+A `const` bound to a table, or `ref("Table")` itself, can name a column as a property. The compiler writes the structured reference, putting a column name with spaces or special characters in a second pair of brackets:
+
+```js
+const ledger = ref("CADLedger");
+ledger.DR                   // CADLedger[DR]
+ledger["Opening Balance"]   // CADLedger[[Opening Balance]]
+```
+
+`ledger[DR]` is reported, because in JavaScript it reads the property named by the value of a variable `DR`.
+
+A function may read columns of a table passed to it. In Excel, a `LAMBDA` parameter holds values without column names, so the compiler writes the function for the table instead: when a call passes a table, as `ref("Table")` or a `const` bound to one, the call uses a copy of the function in which that parameter is the table. That also applies when the function passes the parameter on to another function that reads its columns.
+
+```js
+const ledger = ref("CADLedger");
+function net(t) { return SUM(t.DR) - SUM(t.CR); }
+return net(ledger);
+// =LET(net,LAMBDA(SUM(CADLedger[DR])-SUM(CADLedger[CR])),net())
+```
+
+- A function called with two tables is written twice, as `net_CADLedger` and `net_USDLedger`.
+- The function is only written as it stands, without a table, when something calls it with another value or uses it as a value, as in `MAP(range, net)`. Reading a column of the parameter is then reported.
 
 Relative parts of a reference move when the formula is filled or copied. `$B7:$F7` becomes `$B8:$F8` one row down, while table columns and workbook names stay put. The text is checked when the program is compiled: an unbalanced bracket, a column past `XFD`, or text that is not one of the forms above is reported. Because the reference is fixed at compile time, `ref()` cannot take a calculated value. Use `INDIRECT` or `OFFSET` for references built at calculation time.
 
@@ -63,20 +87,35 @@ A name that is not declared in the program is looked up among Excel's built-in f
 
 | Source | Formula | Notes |
 | --- | --- | --- |
-| `a + b`, `a - b`, `a * b`, `a / b` | `a+b`, `a-b`, `a*b`, `a/b` | `+` only adds numbers. To join text, use `CONCAT(a, b)`; `"a" + x` is reported. |
+| `a + b`, `a - b`, `a * b`, `a / b` | `a+b`, `a-b`, `a*b`, `a/b` | |
+| `"<=" + a` | `"<="&a` | See [Joining text](#joining-text). |
 | `a ** b` | `a^b` | |
 | `-a` | `-a` | |
 | `a === b`, `a == b` | `a=b` | Text compares without regard to case. |
 | `a !== b`, `a != b` | `a<>b` | |
 | `<`, `<=`, `>`, `>=` | the same | |
-| `!a` | `NOT(a)` | |
-| `test ? a : b` | `IF(test,a,b)` | See [Conditions](#conditions). |
+| `!a` | `NOT(a)` | See [Conditions](#conditions). |
+| `test ? a : b` | `IF(test,a,b)` | |
+| `a && b`, `a \|\| b` | `IF(a,b,FALSE)`, `IF(a,TRUE,b)` | For other operands than booleans, see [Logical operators](#logical-operators). |
+| `a ?? b` | `IF(a="",b,a)` | See [null and undefined](#null-and-undefined). |
 
 Parentheses in the formula follow Excel's precedence rules, which differ from JavaScript's, so `(-2) ** 2` compiles to `-2^2` and `-(2 ** 2)` to `-(2^2)`. Excel applies unary minus before `^` and evaluates `^` from left to right, so `2 ** 3 ** 2` compiles to `2^(3^2)`.
 
 **Operators on ranges work cell by cell.** When an operand is a range or an array, Excel applies the operator to each element and returns an array of the same shape. `LEN(names) > 0` is an array of `TRUE` and `FALSE`, one for each cell of `names`, which is what `XLOOKUP(true, LEN(names) > 0, names)` needs. `ref("A1:A3") * 2` is an array of three numbers. The same applies to function calls that expect a single value, such as `LEN` here.
 
-Not supported: `%` (use `MOD`, which takes the sign of the divisor rather than the dividend), `&&` and `||` (use `AND` and `OR` for single values, or `*` and `+` to combine array masks), `??`, the bitwise operators (use `BITAND`, `BITOR`, `BITXOR`, `BITLSHIFT`, `BITRSHIFT`), unary `+` (use `VALUE` or `N`), `typeof`, `in`, `instanceof`, assignment, `++` and `--`.
+### Joining text
+
+In JavaScript, `+` joins when either operand is text. Excel's `+` only adds numbers and joins with `&`. The compiler writes `&` when it can see that an operand of `+` is text: a text literal, a `const` bound to text, or another join. Chains follow JavaScript's order, from left to right:
+
+| Source | Formula | JavaScript result |
+| --- | --- | --- |
+| `"<=" + date` | `"<="&date` | |
+| `"a" + 1 + 2` | `"a"&1&2` | `"a12"` |
+| `1 + 2 + "a"` | `1+2&"a"` | `"3a"`: Excel's `+` binds more tightly than `&` |
+
+When neither operand is visibly text, as in `ref("A1") + ref("B1")`, the compiler writes `+`. If a cell holds text, Excel's `+` returns `#VALUE!` where JavaScript would join, so use `CONCAT` to join values that may be text. Booleans join as `TRUE` and `FALSE` rather than `true` and `false`, and numbers are written as Excel formats them, with at most 15 significant digits.
+
+Not supported: `%` (use `MOD`, which takes the sign of the divisor rather than the dividend), the bitwise operators (use `BITAND`, `BITOR`, `BITXOR`, `BITLSHIFT`, `BITRSHIFT`), unary `+` (use `VALUE` or `N`), `typeof`, `in`, `instanceof`, assignment, `++` and `--`.
 
 ## Functions
 
@@ -109,11 +148,67 @@ The formula runs in Excel, so values behave as Excel values:
 
 `test ? a : b` compiles to `IF(test, a, b)`, which returns the branch it picks: with a single `TRUE` or `FALSE` condition, Excel calculates only that branch. An error in the other branch does not reach the result, so `d === 0 ? 0 : 10 / d` returns 0 when `d` is 0. When the condition is an array, `IF` works element by element: it calculates both branches and picks from them per element. An error in the condition itself is the result.
 
-`AND` and `OR` calculate all of their arguments; they do not short-circuit as `&&` and `||` do.
+**Truthiness follows JavaScript.** The test of `?:`, `if` and `!`, and the operands of `&&` and `||` there, count `FALSE`, `0`, `""`, `null` and an empty cell as false, and any other value as true, element by element. Excel's `IF` agrees for numbers and booleans, but returns `#VALUE!` for text. So a test the compiler cannot see is a number or a boolean is written as JavaScript's test:
+
+| Source | Formula |
+| --- | --- |
+| `if (a > b)`, `if (ISBLANK(a))`, `if (COUNT(r))` | `IF(a>b, …)`: a comparison, a boolean or a number goes straight into `IF` |
+| `if (ref("A1"))` | `IF((A1<>"")*(A1<>0)*(A1<>FALSE), …)` |
+| `if (CONCAT(a, b))` | `IF(LET(test,CONCAT(a,b),(test<>"")*(test<>0)*(test<>FALSE)), …)` |
+
+The compiler knows the kind of a literal, a comparison, arithmetic, `!`, a `const` bound to one of these, and Excel functions that always return a boolean (such as `AND`, `OR`, `ISBLANK`, `ISNUMBER`) or a number (such as `SUM`, `COUNT`, `COUNTIFS`, `ROWS`, `LEN`).
+
+### Logical operators
+
+`&&` and `||` work element by element, like the other operators: `ref("A1:A9") > 0 || ref("B1:B9") > 0` is an array of booleans, one for each row. `AND` and `OR` collapse a range into one value, so use them for "all" and "any" over a range: `AND(ref("A1:A9") > 0)`.
+
+As in JavaScript, `a && b` and `a || b` return one of their operands, and only calculate `b` when `a` does not decide the result. Both compile to `IF`, which with a single condition calculates only the branch it picks:
+
+| Source | Formula |
+| --- | --- |
+| `d !== 0 && 10 / d > 1` | `IF(d<>0,10/d>1,FALSE)`, so a zero `d` never reaches the division |
+| `ref("A1") \|\| "default"` | `IF((A1<>"")*(A1<>0)*(A1<>FALSE),A1,"default")` |
+| `SUM(r) \|\| "none"` | `LET(operand,SUM(r),IF(operand,operand,"none"))` |
+
+When the left operand is a calculation that the result may return, it is bound with `LET` so it is calculated once. When it is an array, `IF` calculates both operands and picks per element, and an error in an element it does not pick does not reach the result.
+
+### null and undefined
+
+Excel has no blank value that a formula can return: a reference to an empty cell returns `0`. `null` and `undefined` compile to empty text, `""`, which the cell shows as blank and which compares equal to an empty cell:
+
+| Source | Formula | Notes |
+| --- | --- | --- |
+| `return null;` | `""` | The cell shows nothing. |
+| `[1, null]` | `{1,""}` | |
+| `x === null`, `x == undefined` | `x=""` | `TRUE` for `null`, `""` and an empty cell. |
+| `x !== null` | `x<>""` | |
+| `a ?? b` | `IF(a="",b,a)` | `""` counts as null. |
+| `SUMIFS(r, dates, null)` | `SUMIFS(r,dates,"")` | As a criterion, matches empty cells. |
+
+- `null` and `undefined` are the same value, and equal to `""`: `"" === null` is `TRUE`, and `"" ?? "x"` is `"x"`.
+- `null` has no numeric value in Excel, where `""` in arithmetic is `#VALUE!`. `null + 1`, or `null` in any other calculation, is reported as `null-arithmetic`; `null` in a join is empty text, so `"a" + null` is `"a"`.
+- A program may declare its own `undefined`, which then hides this one.
+
+### `if` statements
+
+An `if` statement whose branch returns compiles to `IF`, so its condition behaves as in a conditional expression. Without an `else`, the rest of the body is what runs when the condition is false, and becomes the third argument of the `IF`:
+
+```js
+const d = ref("A1");
+if (d === 0) return 0;
+const q = 10 / d;
+return q * q;
+// =IF(A1=0,0,LET(q,10/A1,q*q))
+```
+
+- `if`, `else if` and `else` chains compile to nested `IF`s. A branch may be a single `return` or a block with its own `const` declarations, which become a `LET` inside that branch.
+- Every branch must end with a `return`. An `if` with no `else` must be followed by a `return` for when its condition is false.
+- Declarations after an `if` only run when its condition is false, so they stay inside that `IF`'s branch. A `const` declared after an `if` cannot be read before it, in the `if`'s condition or branch, as JavaScript would throw there.
+- Function declarations are hoisted above the `if`, unless they read a `const` declared after it.
 
 ## What the compiler writes
 
-- Each scope with bindings becomes one `LET`, and each function becomes a `LAMBDA` bound in that `LET`. A scope with more than 126 bindings, the most one `LET` takes, continues in a nested `LET`.
+- Each scope with bindings becomes one `LET`, and each function becomes a `LAMBDA` bound in that `LET`. The declarations after an `if`, and those inside a branch, become a `LET` inside that branch of the `IF`. A scope with more than 126 bindings, the most one `LET` takes, continues in a nested `LET`.
 - Bindings appear in source order, except that a function moves below the constants it reads, because a `LET` name only sees the names before it.
 - **Simple programs stay simple.** `return SUM(ref("A2:A10"));` compiles to `=SUM(A2:A10)`. The compiler:
   - drops bindings nothing uses, with a warning;
@@ -150,18 +245,18 @@ Every diagnostic has a stable `code`:
 | `unknown-function` | A call of a name that is neither a local function nor an Excel function. |
 | `function-as-value` | An Excel function used as a value outside a call's arguments. |
 | `invalid-reference` | `ref()` without one text literal, or with text that is not a reference. |
-| `missing-return` | A script or function without a final `return`, or a `return` with no value. |
+| `missing-return` | A script, function or `if` branch without a final `return`, or a `return` with no value. |
 | `unreachable-code` | Code after the `return`. |
 | `duplicate-declaration` | A second declaration of a name in one scope. |
-| `used-before-declaration` | A `const` read before its declaration has run. |
+| `used-before-declaration` | A `const` read before its declaration has run, including one declared after an `if` that returns. |
 | `recursive-function` | A function that calls itself, directly or through other functions. |
 | `argument-count` | A call of a local function with the wrong number of arguments. |
-| `text-concatenation` | `+` with text, which Excel cannot add. |
 | `invalid-number` | A number too large for Excel. |
+| `null-arithmetic` | `null` or `undefined` in a calculation, where Excel's `""` would be `#VALUE!`. |
 | `text-too-long`, `too-many-arguments`, `too-many-parameters`, `formula-too-long`, `nesting-too-deep` | An Excel limit; see [Limits](#limits). |
 | `too-complex` | An expression nested thousands of levels deep, beyond what the compiler can walk. A chain of operators such as `a + b + c + ...` is not nested in this sense, and compiles at any length Excel allows. |
-| `unused-binding` (warning) | A `const` or function nothing uses. It is left out of the formula. |
+| `unused-binding` (warning) | A `const` or function nothing uses. It is left out of the formula. Not reported in a scope with errors, where an error may hide a use. |
 
 ## Not in this release
 
-Loops, `if` statements, mutation, objects, classes, `async` code, writes to the workbook, and TypeScript syntax such as type annotations are outside the subset. Use conditional expressions in place of `if`, and Excel's array functions (`MAP`, `REDUCE`, `SCAN`, `MAKEARRAY`, `SEQUENCE`) in place of loops.
+Loops, `switch`, mutation, objects, classes, `async` code, writes to the workbook, and TypeScript syntax such as type annotations are outside the subset. Use Excel's array functions (`MAP`, `REDUCE`, `SCAN`, `MAKEARRAY`, `SEQUENCE`) in place of loops.
